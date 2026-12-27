@@ -25,6 +25,16 @@ inline std::uint32_t read_u32(std::span<const std::byte> in) {
     return value;
 }
 
+inline void append_u64(std::vector<std::byte>& out, std::uint64_t value) {
+    append_u32(out, static_cast<std::uint32_t>(value));
+    append_u32(out, static_cast<std::uint32_t>(value >> 32));
+}
+
+// The caller checks that eight bytes are there.
+inline std::uint64_t read_u64(std::span<const std::byte> in) {
+    return read_u32(in) | std::uint64_t{read_u32(in.subspan(4))} << 32;
+}
+
 inline void append_text(std::vector<std::byte>& out, std::string_view text) {
     auto bytes = std::as_bytes(std::span(text));
     out.insert(out.end(), bytes.begin(), bytes.end());

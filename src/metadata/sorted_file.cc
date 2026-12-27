@@ -116,9 +116,7 @@ Result<void> write_sorted_file(File& file, const Entries& entries) {
 
     append_checksum(index);
     std::vector<std::byte> footer;
-    std::uint64_t index_size = index.size();
-    append_u32(footer, static_cast<std::uint32_t>(index_size));
-    append_u32(footer, static_cast<std::uint32_t>(index_size >> 32));
+    append_u64(footer, index.size());
     append_text(footer, kMagic);
     append_checksum(footer);
 
@@ -137,8 +135,7 @@ Result<SortedFile> SortedFile::open(std::unique_ptr<File> file) {
     if (!footer) return std::unexpected(footer.error());
     auto footer_bytes = std::span<const std::byte>(*footer);
     if (to_text(footer_bytes.subspan(8)) != kMagic) return damaged("not a sorted file");
-    std::uint64_t index_size =
-        read_u32(footer_bytes) | std::uint64_t{read_u32(footer_bytes.subspan(4))} << 32;
+    std::uint64_t index_size = read_u64(footer_bytes);
     if (index_size > footer_offset) return damaged("index does not fit");
     std::uint64_t index_offset = footer_offset - index_size;
 

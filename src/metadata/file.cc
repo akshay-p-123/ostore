@@ -1,11 +1,13 @@
 #include "metadata/file.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 
@@ -102,7 +104,71 @@ private:
     Descriptor fd_;
 };
 
+class LinuxDirectory : public Directory {
+public:
+    LinuxDirectory(Descriptor fd, std::string path) : fd_(std::move(fd)), path_(std::move(path)) {}
+
+    Result<std::vector<std::string>> list() override {
+        std::vector<std::string> names;
+        std::error_code error;
+        std::filesystem::directory_iterator entry(path_, error);
+        for (; !error && entry != std::filesystem::directory_iterator(); entry.increment(error)) {
+            names.push_back(entry->path().filename().string());
+        }
+        if (error) {
+            return std::unexpected(Error{ErrorCode::io, "list " + path_ + ": " + error.message()});
+        }
+        return names;
+    }
+
+    Result<std::unique_ptr<File>> open(const std::string& name) override {
+        return open_with(name, 0);
+    }
+
+    Result<std::unique_ptr<File>> create(const std::string& name) override {
+        auto file = open_with(name, O_CREAT | O_EXCL);
+        if (!file) return file;
+        if (auto done = flush(); !done) return std::unexpected(done.error());
+        return file;
+    }
+
+    Result<void> replace(const std::string& from, const std::string& to) override {
+        if (::renameat(fd_.get(), from.c_str(), fd_.get(), to.c_str()) != 0) {
+            return io_error("rename " + from);
+        }
+        return flush();
+    }
+
+    Result<void> remove(const std::string& name) override {
+        if (::unlinkat(fd_.get(), name.c_str(), 0) != 0) return io_error("remove " + name);
+        return {};
+    }
+
+private:
+    Result<std::unique_ptr<File>> open_with(const std::string& name, int flags) {
+        Descriptor fd(::openat(fd_.get(), name.c_str(), O_RDWR | O_APPEND | O_CLOEXEC | flags, 0644));
+        if (fd.get() < 0) return io_error("open " + name);
+        return std::make_unique<LinuxFile>(std::move(fd));
+    }
+
+    // Makes changes to the names permanent.
+    Result<void> flush() {
+        if (::fsync(fd_.get()) != 0) return io_error("fsync directory " + path_);
+        return {};
+    }
+
+    Descriptor fd_;
+    std::string path_;
+};
+
 }  // namespace
+
+Result<std::unique_ptr<Directory>> open_directory(const std::string& path) {
+    Descriptor fd(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.get() < 0) return io_error("open directory " + path);
+    if (::flock(fd.get(), LOCK_EX | LOCK_NB) != 0) return io_error("lock " + path);
+    return std::make_unique<LinuxDirectory>(std::move(fd), path);
+}
 
 Result<std::unique_ptr<File>> open_file(const std::string& path) {
     Descriptor fd(::open(path.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644));

@@ -32,6 +32,10 @@ class SimulatedFile : public ostore::File {
 public:
     explicit SimulatedFile(SimulatedDisk& disk) : disk_(disk) {}
 
+    static std::unexpected<ostore::Error> failure() {
+        return std::unexpected(ostore::Error{ostore::ErrorCode::io, "simulated failure"});
+    }
+
     ostore::Result<std::vector<std::byte>> read_all() override { return disk_.cached; }
 
     ostore::Result<std::uint64_t> size() override { return disk_.cached.size(); }
@@ -67,9 +71,5 @@ public:
     }
 
 private:
-    static std::unexpected<ostore::Error> failure() {
-        return std::unexpected(ostore::Error{ostore::ErrorCode::io, "simulated failure"});
-    }
-
     SimulatedDisk& disk_;
 };

@@ -20,6 +20,7 @@ add_subdirectory(/usr/src/googletest googletest EXCLUDE_FROM_ALL)
 add_library(metadata
   src/metadata/file.cc
   src/metadata/log.cc
+  src/metadata/manifest.cc
   src/metadata/metadata_store.cc
   src/metadata/sorted_file.cc)
 target_include_directories(metadata PUBLIC src)
@@ -28,6 +29,7 @@ target_compile_options(metadata PRIVATE -Wall -Wextra -Wconversion -Werror)
 enable_testing()
 include(GoogleTest)
 add_executable(metadata_test
+  tests/metadata/manifest_test.cc
   tests/metadata/metadata_store_test.cc
   tests/metadata/sorted_file_test.cc)
 target_compile_options(metadata_test PRIVATE -Wall -Wextra -Werror)
