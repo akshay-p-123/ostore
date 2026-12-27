@@ -1,0 +1,73 @@
+# Overlay on AutoMQ's docker/docker-compose.yaml (release 1.7.5).
+# Puts a recording proxy between the AutoMQ node and the store.
+name: ostore-trace-automq
+
+services:
+  # The demo empties both buckets every time this helper starts. Only create them here, so that
+  # starting the stack again never deletes data.
+  mc:
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set minio http://minio:9000 minioadmin minioadmin) do echo '...waiting...' && sleep 1; done;
+      /usr/bin/mc mb --ignore-existing minio/automq-data;
+      /usr/bin/mc mb --ignore-existing minio/automq-ops;
+      tail -f /dev/null
+      "
+
+  server1:
+    # Same command as the demo, with the store reached through the proxy. The overrides file lets
+    # a restart change a setting without recreating the container, which would lose its metadata.
+    command:
+      - bash
+      - -c
+      - |
+        /opt/automq/kafka/bin/kafka-server-start.sh \
+        /opt/automq/kafka/config/kraft/server.properties \
+        --override cluster.id=$$CLUSTER_ID \
+        --override node.id=0 \
+        --override controller.quorum.voters=0@server1:9093 \
+        --override controller.quorum.bootstrap.servers=server1:9093 \
+        --override advertised.listeners=PLAINTEXT://server1:9092 \
+        --override s3.data.buckets='0@s3://automq-data?region=us-east-1&endpoint=http://proxy:9000&pathStyle=true' \
+        --override s3.ops.buckets='1@s3://automq-ops?region=us-east-1&endpoint=http://proxy:9000&pathStyle=true' \
+        --override s3.wal.path='0@s3://automq-data?region=us-east-1&endpoint=http://proxy:9000&pathStyle=true' \
+        $$(cat /trace-overrides/server1.txt)
+    environment:
+      # AutoMQ's default is 600000 (10 min). It is read only from the environment.
+      AUTOMQ_STREAM_COMPACTION_MINOR_V1_INTERVAL: "${MINOR_V1_INTERVAL_MS:-600000}"
+    volumes:
+      - ${OSTORE_ROOT:?}/docs/experiments/data/002/overrides:/trace-overrides:ro
+    depends_on:
+      proxy:
+        condition: service_started
+
+  # Requests are signed over the Host header, so it must reach the store unchanged.
+  proxy:
+    image: mitmproxy/mitmproxy:12.3.2
+    environment:
+      TRACE_FILE: /trace/trace.jsonl
+    command:
+      - mitmdump
+      - --quiet
+      - --mode
+      - reverse:http://minio:9000
+      - --listen-port
+      - "9000"
+      - --set
+      - keep_host_header=true
+      - -s
+      - /tools/record.py
+    volumes:
+      - ${OSTORE_ROOT:?}/tools/trace:/tools:ro
+      - ${OSTORE_ROOT:?}/docs/experiments/data/002/session:/trace
+    networks:
+      - automq_net
+    depends_on:
+      - minio
+
+  # Kafka command-line clients, so load does not run inside the node's container.
+  client:
+    image: apache/kafka:4.0.0
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      - automq_net

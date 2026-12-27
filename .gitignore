@@ -1,0 +1,7 @@
+# Pinned files from other projects, used only by tools/trace
+/third_party/inkless/
+/third_party/automq/
+__pycache__/
+/docs
+.vscode
+.devcontainer

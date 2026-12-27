@@ -1,0 +1,49 @@
+# Overlay on Inkless's docker-compose.yml and docker-compose.s3-local.yml (release 0.53).
+# Puts a recording proxy between the brokers and the store.
+name: ostore-trace
+
+services:
+  broker:
+    environment:
+      KAFKA_INKLESS_STORAGE_S3_ENDPOINT_URL: "http://proxy:9000"
+      # Inkless's default; its demo lowers this to 100.
+      KAFKA_INKLESS_CONSUME_CACHE_MAX_COUNT: "${CACHE_MAX_COUNT:-1000}"
+    depends_on:
+      proxy:
+        condition: service_started
+
+  broker2:
+    environment:
+      KAFKA_INKLESS_STORAGE_S3_ENDPOINT_URL: "http://proxy:9000"
+      # Inkless's default; its demo lowers this to 100.
+      KAFKA_INKLESS_CONSUME_CACHE_MAX_COUNT: "${CACHE_MAX_COUNT:-1000}"
+    depends_on:
+      proxy:
+        condition: service_started
+
+  # Requests are signed over the Host header, so it must reach the store unchanged.
+  proxy:
+    image: mitmproxy/mitmproxy:12.3.2
+    environment:
+      TRACE_FILE: /trace/trace.jsonl
+    command:
+      - mitmdump
+      - --quiet
+      - --mode
+      - reverse:http://storage:9000
+      - --listen-port
+      - "9000"
+      - --set
+      - keep_host_header=true
+      - -s
+      - /tools/record.py
+    volumes:
+      - ${OSTORE_ROOT:?}/tools/trace:/tools:ro
+      - ${OSTORE_ROOT:?}/docs/experiments/data/001/session:/trace
+    depends_on:
+      - storage
+
+  # Kafka command-line clients, so load does not run inside a broker container.
+  client:
+    image: apache/kafka:4.0.0
+    entrypoint: ["sleep", "infinity"]
