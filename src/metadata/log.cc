@@ -5,11 +5,11 @@
 #include <string_view>
 #include <utility>
 
+#include "metadata/bytes.h"
+
 namespace ostore {
 namespace { //hides functions to inside this file
 
-constexpr std::byte kPut{1};
-constexpr std::byte kDelete{2};
 constexpr std::string_view kMagic = "OSTLOG01";
 
 //lambda function to make a lookup table for checksum calcs (run at compile time)
@@ -22,26 +22,6 @@ constexpr std::array<std::uint32_t, 256> kCrcTable = [] {
     }
     return table;
 }();
-
-void append_u32(std::vector<std::byte>& out, std::uint32_t value) {
-    for (int shift = 0; shift < 32; shift += 8) out.push_back(std::byte(value >> shift));
-}
-
-// The caller checks that four bytes are there.
-std::uint32_t read_u32(std::span<const std::byte> in) {
-    std::uint32_t value = 0;
-    for (int i = 0; i < 4; ++i) value |= std::to_integer<std::uint32_t>(in[i]) << (8 * i);
-    return value;
-}
-
-void append_text(std::vector<std::byte>& out, std::string_view text) {
-    auto bytes = std::as_bytes(std::span(text));
-    out.insert(out.end(), bytes.begin(), bytes.end());
-}
-
-std::string to_text(std::span<const std::byte> bytes) {
-    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-}
 
 std::uint32_t record_checksum(std::uint32_t log_id, std::span<const std::byte> length,
                               std::span<const std::byte> payload) {

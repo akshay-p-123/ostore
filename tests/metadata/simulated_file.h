@@ -34,6 +34,17 @@ public:
 
     ostore::Result<std::vector<std::byte>> read_all() override { return disk_.cached; }
 
+    ostore::Result<std::uint64_t> size() override { return disk_.cached.size(); }
+
+    ostore::Result<std::vector<std::byte>> read(std::uint64_t offset, std::size_t size) override {
+        if (offset > disk_.cached.size() || size > disk_.cached.size() - offset) {
+            return std::unexpected(
+                ostore::Error{ostore::ErrorCode::corrupt, "file ends too early"});
+        }
+        auto from = disk_.cached.begin() + static_cast<std::ptrdiff_t>(offset);
+        return std::vector<std::byte>(from, from + static_cast<std::ptrdiff_t>(size));
+    }
+
     ostore::Result<void> append(std::span<const std::byte> bytes) override {
         auto accepted = bytes;
         if (disk_.append_fails_after) {

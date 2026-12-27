@@ -20,13 +20,16 @@ add_subdirectory(/usr/src/googletest googletest EXCLUDE_FROM_ALL)
 add_library(metadata
   src/metadata/file.cc
   src/metadata/log.cc
-  src/metadata/metadata_store.cc)
+  src/metadata/metadata_store.cc
+  src/metadata/sorted_file.cc)
 target_include_directories(metadata PUBLIC src)
 target_compile_options(metadata PRIVATE -Wall -Wextra -Wconversion -Werror)
 
 enable_testing()
 include(GoogleTest)
-add_executable(metadata_test tests/metadata/metadata_store_test.cc)
+add_executable(metadata_test
+  tests/metadata/metadata_store_test.cc
+  tests/metadata/sorted_file_test.cc)
 target_compile_options(metadata_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(metadata_test PRIVATE metadata GTest::gtest_main Threads::Threads)
 gtest_discover_tests(metadata_test)

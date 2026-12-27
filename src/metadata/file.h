@@ -18,6 +18,12 @@ public:
 
     [[nodiscard]] virtual Result<std::vector<std::byte>> read_all() = 0; //child class needs to implement
 
+    [[nodiscard]] virtual Result<std::uint64_t> size() = 0;
+
+    // Returns exactly `size` bytes, or an error if the file ends before that.
+    [[nodiscard]] virtual Result<std::vector<std::byte>> read(std::uint64_t offset,
+                                                              std::size_t size) = 0;
+
     // Adds bytes at the end. They may be lost in a power failure until flush() succeeds.
     // After an error, any part of the bytes may have been added.
     [[nodiscard]] virtual Result<void> append(std::span<const std::byte> bytes) = 0; // std::span does not own the memory or copy it

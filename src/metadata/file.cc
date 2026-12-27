@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
@@ -51,6 +52,28 @@ public:
             if (n == 0) return bytes;
             bytes.insert(bytes.end(), chunk.begin(), chunk.begin() + n);
         }
+    }
+
+    Result<std::uint64_t> size() override {
+        struct stat info;
+        if (::fstat(fd_.get(), &info) != 0) return io_error("fstat");
+        return static_cast<std::uint64_t>(info.st_size);
+    }
+
+    Result<std::vector<std::byte>> read(std::uint64_t offset, std::size_t size) override {
+        std::vector<std::byte> bytes(size);
+        std::size_t done = 0;
+        while (done < size) {
+            ssize_t n = ::pread(fd_.get(), bytes.data() + done, size - done,
+                                static_cast<off_t>(offset + done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return io_error("read");
+            if (n == 0) {
+                return std::unexpected(Error{ErrorCode::corrupt, "file ends too early"});
+            }
+            done += static_cast<std::size_t>(n);
+        }
+        return bytes;
     }
 
     Result<void> append(std::span<const std::byte> bytes) override {
