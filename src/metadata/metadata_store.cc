@@ -176,7 +176,13 @@ Result<std::unique_ptr<MetadataStore>> MetadataStore::open(std::shared_ptr<Direc
     if (auto done = remove_leftovers(*directory, *files, manifest); !done) {
         return std::unexpected(done.error());
     }
-    store->worker_ = std::jthread([&store = *store](std::stop_token stop) { store.run(stop); });
+    if (!manifest.sorted_files.empty()) {
+        store->next_sorted_file_ = std::ranges::max(manifest.sorted_files) + 1;
+    }
+    store->switcher_ =
+        std::jthread([&store = *store](std::stop_token stop) { store.run_switches(stop); });
+    store->merger_ =
+        std::jthread([&store = *store](std::stop_token stop) { store.run_merges(stop); });
     return store;
 }
 
@@ -213,7 +219,12 @@ Result<void> MetadataStore::commit(Change change) {
     return {};
 }
 
-void MetadataStore::run(std::stop_token stop) {
+void MetadataStore::fail(const Error& error) {
+    if (!failed_) failed_ = error;
+    changed_.notify_all();
+}
+
+void MetadataStore::run_switches(std::stop_token stop) {
     std::unique_lock lock(mutex_);
     while (true) {
         // After a failed write the log may end in part of a record, so never switch then.
@@ -222,12 +233,87 @@ void MetadataStore::run(std::stop_token stop) {
         lock.unlock();
         auto done = switch_log();
         lock.lock();
-        if (!done) {
-            // The manifest on disk may be the old or the new one. A restart will tell.
-            if (!failed_) failed_ = done.error();
-            changed_.notify_all();
-        }
+        // The manifest on disk may be the old or the new one. A restart will tell.
+        if (!done) fail(done.error());
     }
+}
+
+void MetadataStore::run_merges(std::stop_token stop) {
+    std::unique_lock lock(mutex_);
+    while (true) {
+        std::optional<MergeRange> range;
+        changed_.wait(lock, stop, [&] {
+            std::vector<std::uint64_t> sizes;
+            for (const auto& file : sorted_files_) sizes.push_back(file->size());
+            range = pick_merge(sizes);
+            return !failed_ && range;
+        });
+        if (stop.stop_requested()) return;
+        auto files = sorted_files_;
+        lock.unlock();
+        auto done = merge(*range, std::span(files).subspan(range->first, range->count));
+        files.clear();
+        lock.lock();
+        if (!done) fail(done.error());
+    }
+}
+
+Result<void> MetadataStore::update_manifest(const std::function<void(Manifest&)>& change) {
+    std::lock_guard lock(manifest_mutex_);
+    change(manifest_);
+    return write_manifest(*directory_, manifest_);
+}
+
+std::optional<MergeRange> pick_merge(std::span<const std::uint64_t> sizes) {
+    constexpr std::size_t kFewest = 4;
+    for (std::size_t end = sizes.size(); end >= kFewest; --end) {
+        std::size_t first = end - 1;
+        std::uint64_t total = sizes[first];
+        while (first > 0 && sizes[first - 1] <= total + total / 4) total += sizes[--first];
+        if (end - first >= kFewest) return MergeRange{first, end - first};
+    }
+    return std::nullopt;
+}
+
+// Changes, reads and log switches continue meanwhile. Until the manifest is replaced, the old
+// files are the ones that count, and a restart deletes the new one.
+Result<void> MetadataStore::merge(MergeRange range,
+                                  std::span<const std::shared_ptr<const SortedFile>> files) {
+    const std::uint64_t number = next_sorted_file_++;
+    auto file = directory_->create(sorted_file_name(number));
+    if (!file) return std::unexpected(file.error());
+    const bool includes_oldest = range.first == 0;
+    if (auto done = merge_sorted_files(files, includes_oldest, **file); !done) return done;
+    // This checks the whole file, while the old ones still exist.
+    auto merged = SortedFile::open(std::move(*file));
+    if (!merged) return error_in(sorted_file_name(number), merged.error());
+
+    // Puts the new file in the place of the old ones.
+    auto replace_range = [&](auto& list, auto replacement) {
+        auto first = list.begin() + static_cast<std::ptrdiff_t>(range.first);
+        *first = std::move(replacement);
+        list.erase(first + 1, first + static_cast<std::ptrdiff_t>(range.count));
+    };
+
+    // The commit point: from here on the new file replaces the old ones.
+    std::vector<std::uint64_t> old_numbers;
+    auto done = update_manifest([&](Manifest& manifest) {
+        auto old = std::span(manifest.sorted_files).subspan(range.first, range.count);
+        old_numbers.assign(old.begin(), old.end());
+        replace_range(manifest.sorted_files, number);
+    });
+    if (!done) return done;
+
+    {
+        std::lock_guard lock(mutex_);
+        replace_range(sorted_files_, std::make_shared<const SortedFile>(std::move(*merged)));
+    }
+    for (std::uint64_t old : old_numbers) {
+        // A read that already uses the file can finish: the data stays until the file is closed.
+        // If this fails, the next start deletes the file.
+        (void)directory_->remove(sorted_file_name(old));
+    }
+    return {};
 }
 
 // Until the new log is in use, commit() waits. After that, changes continue.
@@ -236,8 +322,8 @@ Result<void> MetadataStore::switch_log() {
     const std::uint64_t next_log = manifest_.last_log + 1;
     auto log = create_log(*directory_, next_log);
     if (!log) return std::unexpected(log.error());
-    manifest_.last_log = next_log;
-    if (auto done = write_manifest(*directory_, manifest_); !done) return done;
+    auto named = update_manifest([&](Manifest& manifest) { manifest.last_log = next_log; });
+    if (!named) return named;
 
     std::shared_ptr<const Entries> frozen;
     {
@@ -249,8 +335,7 @@ Result<void> MetadataStore::switch_log() {
     }
     changed_.notify_all();
 
-    std::uint64_t number = 1;
-    if (!manifest_.sorted_files.empty()) number = std::ranges::max(manifest_.sorted_files) + 1;
+    const std::uint64_t number = next_sorted_file_++;
     auto file = directory_->create(sorted_file_name(number));
     if (!file) return std::unexpected(file.error());
     if (auto done = write_sorted_file(**file, *frozen); !done) return done;
@@ -258,9 +343,11 @@ Result<void> MetadataStore::switch_log() {
     if (!sorted_file) return error_in(sorted_file_name(number), sorted_file.error());
 
     // The commit point: from here on the sorted file replaces the old logs.
-    manifest_.first_log = next_log;
-    manifest_.sorted_files.push_back(number);
-    if (auto done = write_manifest(*directory_, manifest_); !done) return done;
+    auto replaced = update_manifest([&](Manifest& manifest) {
+        manifest.first_log = next_log;
+        manifest.sorted_files.push_back(number);
+    });
+    if (!replaced) return replaced;
 
     {
         // Together, so that readers always find these entries in exactly one place.
@@ -268,6 +355,7 @@ Result<void> MetadataStore::switch_log() {
         sorted_files_.push_back(std::make_shared<SortedFile>(std::move(*sorted_file)));
         frozen_.reset();
     }
+    changed_.notify_all();  // there may be enough files for a merge now
     for (std::uint64_t old = old_first_log; old < next_log; ++old) {
         // If this fails, the next start deletes the log.
         (void)directory_->remove(log_name(old));

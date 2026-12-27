@@ -10,6 +10,7 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <numeric>
 #include <random>
 #include <semaphore>
 #include <string>
@@ -741,6 +742,242 @@ TEST(Switch, CanStopAnywhere) {
     EXPECT_GT(longest, 100);
 }
 
+TEST(Merge, PicksNeighborsOfSimilarSize) {
+    using Sizes = std::vector<std::uint64_t>;
+    EXPECT_EQ(pick_merge(Sizes{}), std::nullopt);
+    EXPECT_EQ(pick_merge(Sizes{100, 100, 100}), std::nullopt);
+    EXPECT_EQ(pick_merge(Sizes{100, 100, 100, 100}), (MergeRange{0, 4}));
+    EXPECT_EQ(pick_merge(Sizes{1000, 100, 100, 100, 100}), (MergeRange{1, 4}));
+    EXPECT_EQ(pick_merge(Sizes{1000, 100, 100, 100, 100, 1}), (MergeRange{1, 4}));
+    EXPECT_EQ(pick_merge(Sizes{125, 100}), std::nullopt);
+    EXPECT_EQ(pick_merge(Sizes{500, 250, 125, 100}), (MergeRange{0, 4}));
+    EXPECT_EQ(pick_merge(Sizes{500, 250, 126, 100}), std::nullopt);
+}
+
+// The example the design was chosen with: 16 files of the same size.
+TEST(Merge, RewritesLittleAndLeavesFewFiles) {
+    std::vector<std::uint64_t> sizes;
+    std::uint64_t rewritten = 0;
+    std::size_t most_files = 0;
+    for (int i = 0; i < 16; ++i) {
+        sizes.push_back(100);
+        most_files = std::max(most_files, sizes.size());
+        while (auto range = pick_merge(sizes)) {
+            auto first = sizes.begin() + std::ptrdiff_t(range->first);
+            auto last = first + std::ptrdiff_t(range->count);
+            *first = std::accumulate(first, last, std::uint64_t{0});
+            rewritten += *first;
+            sizes.erase(first + 1, last);
+        }
+    }
+    EXPECT_EQ(sizes, (std::vector<std::uint64_t>{1600}));
+    EXPECT_EQ(rewritten, 3200u);
+    EXPECT_EQ(most_files, 6u);
+}
+
+// Four files that will be merged, between a bigger older one and a smaller newer one. The merged
+// file gets the highest number, 7, but its place in the list says how old it is.
+std::shared_ptr<SimulatedDirectory> files_to_merge() {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    std::string filler(1000, 'x');
+    directory->add("1.sst", sorted_file_bytes({{"photo", "v1"}, {"z", std::string(9000, 'x')}}));
+    directory->add("2.sst", sorted_file_bytes({{"cat", "v2"}, {"photo", "v2"}, {"f2", filler}}));
+    directory->add("3.sst", sorted_file_bytes({{"photo", std::nullopt}, {"f3", filler}}));
+    directory->add("4.sst", sorted_file_bytes({{"dog", "v4"}, {"f4", filler}}));
+    directory->add("5.sst", sorted_file_bytes({{"cat", "v5"}, {"f5", filler}}));
+    directory->add("6.sst", sorted_file_bytes({{"dog", "v6"}}));
+    directory->add("log-1", encode_log_header(kLogId));
+    EXPECT_TRUE(write_manifest(*directory, {1, 1, {1, 2, 3, 4, 5, 6}}));
+    return directory;
+}
+
+Model files_to_merge_contents() {
+    std::string filler(1000, 'x');
+    return {{"cat", "v5"},  {"dog", "v6"},  {"z", std::string(9000, 'x')},
+            {"f2", filler}, {"f3", filler}, {"f4", filler}, {"f5", filler}};
+}
+
+const std::vector<std::string> kAfterMerge = {"1.sst", "6.sst", "7.sst", "MANIFEST", "log-1"};
+
+TEST(Merge, TakesThePlaceOfTheFilesItReplaces) {
+    auto directory = files_to_merge();
+    auto store = open_simulated(directory).value();
+    wait_for_files(*directory, kAfterMerge);
+    EXPECT_EQ(contents(*store), files_to_merge_contents());
+    EXPECT_EQ(store->get("photo").value(), std::nullopt);
+    EXPECT_EQ(store->get("dog").value(), "v6");
+    store.reset();
+    EXPECT_EQ(read_manifest(*directory).value(), (Manifest{1, 1, {1, 7, 6}}));
+    directory->lose_power(0, false);
+    EXPECT_EQ(contents(*open_simulated(directory).value()), files_to_merge_contents());
+}
+
+// The fourth switch must start the merge, because no later change will. With the oldest file in
+// the merge, no deleted names may be left.
+TEST(Merge, FollowsASwitchAndDropsDeletedNames) {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    Gate gate(*directory, "4.sst");
+    auto store = open_simulated(directory, 1).value();  // every change fills the log
+    ASSERT_TRUE(store->put("a", "1"));
+    ASSERT_TRUE(store->remove("b"));
+    ASSERT_TRUE(store->put("c", "3"));
+    ASSERT_TRUE(store->remove("a"));
+    gate.wait_until_reached();
+    // Lets the merging thread go back to sleep, so that only the end of the switch can wake it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    gate.open();
+    wait_for_files(*directory, {"5.sst", "MANIFEST", "log-5"});
+    EXPECT_EQ(contents(*store), (Model{{"c", "3"}}));
+    auto merged = SortedFile::open(directory->open("5.sst").value()).value();
+    EXPECT_EQ(merged.list("").value(), (std::vector<Change>{{"c", "3"}}));
+}
+
+// Stops at every step of a merge, including the deletion of the old files.
+TEST(Merge, CanStopAnywhere) {
+    for (bool lose_power : {false, true}) {
+        for (bool keep_names : {false, true}) {
+            for (std::size_t kept : {0, 9, 99999}) {
+                int steps = 0;
+                for (bool finished = false; !finished; ++steps) {
+                    SCOPED_TRACE(testing::Message() << steps << " steps, power " << lose_power
+                                                    << ", " << kept << " bytes, names "
+                                                    << keep_names);
+                    auto directory = files_to_merge();
+                    directory->fail_after(steps);
+                    if (auto store = open_simulated(directory)) {
+                        while (!directory->has_failed() &&
+                               directory->list().value() != kAfterMerge) {
+                            std::this_thread::yield();
+                        }
+                        ASSERT_EQ(contents(**store), files_to_merge_contents());
+                    }
+                    finished = !directory->has_failed();
+                    if (lose_power) {
+                        directory->lose_power(kept, keep_names);
+                    } else {
+                        directory->stop_failing();
+                    }
+                    for (int restart = 0; restart < 2; ++restart) {
+                        auto store = open_simulated(directory);
+                        ASSERT_TRUE(store) << store.error().message;
+                        ASSERT_EQ(contents(**store), files_to_merge_contents());
+                        store->reset();
+                        directory->lose_power(0, false);
+                    }
+                }
+                EXPECT_GT(steps, 10);
+            }
+        }
+    }
+}
+
+// The reason for the second thread: a slow merge holds up neither changes nor log switches.
+TEST(Merge, ChangesAndSwitchesContinueMeanwhile) {
+    auto directory = files_to_merge();
+    Gate gate(*directory, "7.sst");
+    auto store = open_simulated(directory, 1).value();  // every change fills the log
+    gate.wait_until_reached();
+    ASSERT_TRUE(store->put("cat", "new"));
+    ASSERT_TRUE(store->remove("dog"));
+    wait_for_files(*directory, {"1.sst", "2.sst", "3.sst", "4.sst", "5.sst", "6.sst", "8.sst",
+                                "9.sst", "MANIFEST", "log-3"});
+    auto expected = files_to_merge_contents();
+    expected["cat"] = "new";
+    expected.erase("dog");
+    EXPECT_EQ(contents(*store), expected);
+
+    gate.open();
+    wait_for_files(*directory,
+                   {"1.sst", "6.sst", "7.sst", "8.sst", "9.sst", "MANIFEST", "log-3"});
+    EXPECT_EQ(contents(*store), expected);
+    store.reset();
+    EXPECT_EQ(read_manifest(*directory).value(), (Manifest{3, 3, {1, 7, 6, 8, 9}}));
+    EXPECT_EQ(contents(*open_simulated(directory).value()), expected);
+}
+
+// Only the merge fails here: something already has the name it wants to use.
+TEST(Merge, AFailedMergeStopsChangesButNotReads) {
+    auto directory = files_to_merge();
+    std::atomic<bool> taken = false;
+    directory->before_create = [&](const std::string& name) {
+        if (name == "7.sst" && !taken.exchange(true)) (void)directory->create(name);
+    };
+    auto store = open_simulated(directory).value();
+    auto expected = files_to_merge_contents();
+    Result<void> done;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (done && std::chrono::steady_clock::now() < deadline) {
+        done = store->put("new", "1");
+        if (done) expected["new"] = "1";
+    }
+    ASSERT_FALSE(done);
+    EXPECT_EQ(done.error().code, ErrorCode::read_only);
+    EXPECT_EQ(contents(*store), expected);
+
+    // A restart deletes the unfinished file and merges again.
+    store.reset();
+    store = open_simulated(directory).value();
+    EXPECT_TRUE(store->put("new", "1"));
+    expected["new"] = "1";
+    wait_for_files(*directory, kAfterMerge);
+    EXPECT_EQ(contents(*store), expected);
+}
+
+// Random files, merged until there is nothing left to merge, compared with a plain map.
+TEST(Merge, RandomFilesMatchAMap) {
+    int merges = 0;
+    for (unsigned seed = 0; seed < 200; ++seed) {
+        SCOPED_TRACE(seed);
+        std::mt19937 random(seed);
+        auto pick = [&](unsigned limit) { return random() % limit; };
+        auto directory = std::make_shared<SimulatedDirectory>();
+        directory->add("log-1", encode_log_header(kLogId));
+        Manifest manifest{1, 1, {}};
+        Model model;
+        for (std::uint64_t number = 1 + pick(12); number > 0; --number) {
+            Entries entries;
+            std::size_t longest = 1u << pick(10);
+            for (unsigned i = 1 + pick(8); i > 0; --i) {
+                std::optional<std::string> value;
+                if (pick(3) != 0) value = std::string(pick(unsigned(longest)), char('a' + pick(26)));
+                entries["k" + std::to_string(pick(12))] = value;
+            }
+            for (const auto& [name, value] : entries) apply(model, {name, value});
+            manifest.sorted_files.push_back(number);  // the numbers say nothing about age
+            directory->add(std::to_string(number) + ".sst", sorted_file_bytes(entries));
+        }
+        ASSERT_TRUE(write_manifest(*directory, manifest));
+
+        // Restarting after each merge would hide mistakes in the list in memory, so keep it open.
+        auto store = open_simulated(directory).value();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (true) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            auto now = read_manifest(*directory).value()->sorted_files;
+            std::vector<std::uint64_t> sizes;
+            for (std::uint64_t number : now) {
+                auto file = directory->open(std::to_string(number) + ".sst");
+                if (file) sizes.push_back((*file)->size().value());
+            }
+            if (sizes.size() == now.size() && !pick_merge(sizes)) {
+                merges += now != manifest.sorted_files;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        ASSERT_EQ(contents(*store), model);
+        for (int i = 0; i < 12; ++i) {
+            std::string name = "k" + std::to_string(i);
+            auto found = model.find(name);
+            ASSERT_EQ(store->get(name).value(),
+                      found == model.end() ? std::nullopt : std::optional(found->second));
+        }
+        store.reset();
+        ASSERT_EQ(contents(*open_simulated(directory).value()), model);
+    }
+    EXPECT_GT(merges, 50);
+}
+
 // Several threads change, read and list while the log is switched many times.
 void check_threads(std::shared_ptr<Directory> directory) {
     auto store = MetadataStore::open(directory, 3000).value();
@@ -765,7 +1002,8 @@ void check_threads(std::shared_ptr<Directory> directory) {
     }
     auto before = contents(*store);
     store.reset();
-    EXPECT_TRUE(directory->open("3.sst")) << "the log should have been switched several times";
+    auto files = read_manifest(*directory).value()->sorted_files;
+    EXPECT_GT(std::ranges::max(files), 5u) << "there should have been several switches and merges";
     EXPECT_EQ(contents(*MetadataStore::open(directory).value()), before);
 }
 

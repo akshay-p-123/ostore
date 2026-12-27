@@ -23,6 +23,10 @@ public:
         std::lock_guard lock(mutex_);
         steps_left_ = steps;
     }
+    bool has_failed() {
+        std::lock_guard lock(mutex_);
+        return steps_left_ == 0;
+    }
     void stop_failing() { fail_after(std::numeric_limits<int>::max()); }
 
     // Restarts after a power failure. Each file keeps up to `kept` unflushed bytes, and
