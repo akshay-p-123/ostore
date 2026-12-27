@@ -84,45 +84,50 @@ Result<void> visit_block(File& file, std::uint64_t offset, std::size_t size, Vis
 
 }  // namespace
 
-Result<void> write_sorted_file(File& file, const Entries& entries) {
-    std::vector<std::byte> index;
-    std::vector<std::byte> block;
-    std::string_view first_name;
+Result<void> SortedFileWriter::add(std::string_view name,
+                                   const std::optional<std::string>& value) {
+    if (block_.empty()) first_name_ = name;
+    block_.push_back(value ? kPut : kDelete);
+    append_u32(block_, static_cast<std::uint32_t>(name.size()));
+    append_u32(block_, static_cast<std::uint32_t>(value ? value->size() : 0));
+    append_text(block_, name);
+    if (value) append_text(block_, *value);
+    if (block_.size() >= kBlockTarget) return finish_block();
+    return {};
+}
 
-    auto finish_block = [&]() -> Result<void> {
-        append_checksum(block);
-        append_u32(index, static_cast<std::uint32_t>(block.size()));
-        append_u32(index, static_cast<std::uint32_t>(first_name.size()));
-        append_text(index, first_name);
-        auto done = file.append(block);
-        block.clear();
-        return done;
-    };
+Result<void> SortedFileWriter::finish_block() {
+    append_checksum(block_);
+    append_u32(index_, static_cast<std::uint32_t>(block_.size()));
+    append_u32(index_, static_cast<std::uint32_t>(first_name_.size()));
+    append_text(index_, first_name_);
+    auto done = file_.append(block_);
+    block_.clear();
+    return done;
+}
 
-    for (const auto& [name, value] : entries) {
-        if (block.empty()) first_name = name;
-        block.push_back(value ? kPut : kDelete);
-        append_u32(block, static_cast<std::uint32_t>(name.size()));
-        append_u32(block, static_cast<std::uint32_t>(value ? value->size() : 0));
-        append_text(block, name);
-        if (value) append_text(block, *value);
-        if (block.size() >= kBlockTarget) {
-            if (auto done = finish_block(); !done) return done;
-        }
-    }
-    if (!block.empty()) {
+Result<void> SortedFileWriter::finish() {
+    if (!block_.empty()) {
         if (auto done = finish_block(); !done) return done;
     }
 
-    append_checksum(index);
+    append_checksum(index_);
     std::vector<std::byte> footer;
-    append_u64(footer, index.size());
+    append_u64(footer, index_.size());
     append_text(footer, kMagic);
     append_checksum(footer);
 
-    if (auto done = file.append(index); !done) return done;
-    if (auto done = file.append(footer); !done) return done;
-    return file.flush();
+    if (auto done = file_.append(index_); !done) return done;
+    if (auto done = file_.append(footer); !done) return done;
+    return file_.flush();
+}
+
+Result<void> write_sorted_file(File& file, const Entries& entries) {
+    SortedFileWriter writer(file);
+    for (const auto& [name, value] : entries) {
+        if (auto done = writer.add(name, value); !done) return done;
+    }
+    return writer.finish();
 }
 
 Result<SortedFile> SortedFile::open(std::unique_ptr<File> file) {
@@ -169,7 +174,7 @@ Result<SortedFile> SortedFile::open(std::unique_ptr<File> file) {
         if (!done) return std::unexpected(done.error());
         if (first || !ordered) return damaged("names out of order");
     }
-    return SortedFile(std::move(file), std::move(blocks));
+    return SortedFile(std::move(file), *file_size, std::move(blocks));
 }
 
 std::size_t SortedFile::find_block(std::string_view name) const {
@@ -207,6 +212,60 @@ Result<std::vector<Change>> SortedFile::list(std::string_view prefix) const {
         if (!done) return std::unexpected(done.error());
     }
     return found;
+}
+
+Result<std::optional<Change>> SortedFile::Reader::next() {
+    if (next_entry_ == entries_.size()) {
+        if (next_block_ == file_->blocks_.size()) return std::nullopt;
+        entries_.clear();
+        next_entry_ = 0;
+        const Block& block = file_->blocks_[next_block_++];
+        auto done = visit_block(*file_->file_, block.offset, block.size, [&](Change entry) {
+            entries_.push_back(std::move(entry));
+            return true;
+        });
+        if (!done) return std::unexpected(done.error());
+    }
+    return std::move(entries_[next_entry_++]);
+}
+
+Result<void> merge_sorted_files(std::span<const std::shared_ptr<const SortedFile>> files,
+                                bool includes_oldest, File& output) {
+    // The next unused entry of each file, or nothing at the end of the file.
+    struct Input {
+        SortedFile::Reader reader;
+        std::optional<Change> entry;
+    };
+    std::vector<Input> inputs;
+    for (const auto& file : files) {
+        SortedFile::Reader reader(*file);
+        auto entry = reader.next();
+        if (!entry) return std::unexpected(entry.error());
+        inputs.push_back({std::move(reader), std::move(*entry)});
+    }
+
+    SortedFileWriter writer(output);
+    while (true) {
+        // The smallest name. If several files have it, `<=` picks the last one, the newest.
+        Input* newest = nullptr;
+        for (Input& input : inputs) {
+            if (!input.entry) continue;
+            if (!newest || input.entry->name <= newest->entry->name) newest = &input;
+        }
+        if (!newest) return writer.finish();
+
+        const Change change = *newest->entry;
+        if (change.value || !includes_oldest) {
+            if (auto done = writer.add(change.name, change.value); !done) return done;
+        }
+        // Move past this name in every file, which drops the older entries for it.
+        for (Input& input : inputs) {
+            if (!input.entry || input.entry->name != change.name) continue;
+            auto next = input.reader.next();
+            if (!next) return std::unexpected(next.error());
+            input.entry = std::move(*next);
+        }
+    }
 }
 
 }  // namespace ostore

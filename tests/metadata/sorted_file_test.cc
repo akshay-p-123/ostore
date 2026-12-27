@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <list>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -196,6 +197,116 @@ TEST(SortedFile, WorksOnARealFile) {
         EXPECT_EQ(file->list("k1").value(), matching(entries, "k1"));
     }
     std::filesystem::remove_all(directory);
+}
+
+// Sorted files to merge, oldest first, and the disks they are on.
+struct Inputs {
+    std::list<SimulatedDisk> disks;  // a list, because the files point to its elements
+    std::vector<std::shared_ptr<const SortedFile>> files;
+
+    explicit Inputs(const std::vector<Entries>& contents) {
+        for (const Entries& entries : contents) {
+            auto file = open_simulated(disks.emplace_back(written(entries)));
+            EXPECT_TRUE(file);
+            files.push_back(std::make_shared<const SortedFile>(std::move(*file)));
+        }
+    }
+};
+
+// Everything in the merged file, as it is after a power failure.
+std::vector<Change> merged(const std::vector<Entries>& contents, bool includes_oldest) {
+    Inputs inputs(contents);
+    SimulatedDisk disk;
+    SimulatedFile output(disk);
+    EXPECT_TRUE(merge_sorted_files(inputs.files, includes_oldest, output));
+    disk.lose_power();
+    auto file = open_simulated(disk);
+    EXPECT_TRUE(file);
+    return file->list("").value();
+}
+
+TEST(MergeSortedFiles, KeepsOnlyTheNewestEntry) {
+    std::vector<Entries> files = {
+        {{"cat", "v1"}, {"photo", "v1"}},
+        {{"cat", "v2"}, {"photo", "v2"}},
+        {{"photo", std::nullopt}, {"zoo", "v3"}},
+    };
+    EXPECT_EQ(merged(files, false),
+              (std::vector<Change>{{"cat", "v2"}, {"photo", std::nullopt}, {"zoo", "v3"}}));
+}
+
+TEST(MergeSortedFiles, DropsDeletedNamesOnlyWithTheOldestFile) {
+    std::vector<Entries> files = {
+        {{"a", "v1"}, {"b", std::nullopt}},
+        {{"a", std::nullopt}, {"b", "v2"}, {"c", std::nullopt}},
+    };
+    EXPECT_EQ(merged(files, false), (std::vector<Change>{{"a", std::nullopt}, {"b", "v2"},
+                                                         {"c", std::nullopt}}));
+    EXPECT_EQ(merged(files, true), (std::vector<Change>{{"b", "v2"}}));
+}
+
+TEST(MergeSortedFiles, CanLeaveAnEmptyFile) {
+    EXPECT_TRUE(merged({{{"a", "v1"}}, {{"a", std::nullopt}}}, true).empty());
+    EXPECT_TRUE(merged({{}, {}}, false).empty());
+}
+
+TEST(MergeSortedFiles, RandomFilesMatchAMap) {
+    for (unsigned seed = 0; seed < 100; ++seed) {
+        SCOPED_TRACE(seed);
+        std::mt19937 random(seed);
+        auto pick = [&](unsigned limit) { return random() % limit; };
+        std::vector<Entries> files(1 + pick(6));
+        Entries expected;
+        for (Entries& entries : files) {
+            for (unsigned i = pick(200); i > 0; --i) {
+                std::string name;
+                for (unsigned length = pick(8); length > 0; --length) {
+                    name += pick(2) ? 'a' : '\xff';
+                }
+                auto& value = entries[name];
+                value.reset();
+                if (pick(4) != 0) value = std::string(pick(300), static_cast<char>('a' + pick(26)));
+            }
+            for (const auto& [name, value] : entries) expected[name] = value;
+        }
+        ASSERT_EQ(merged(files, false), matching(expected, ""));
+        std::erase_if(expected, [](const auto& entry) { return !entry.second; });
+        ASSERT_EQ(merged(files, true), matching(expected, ""));
+    }
+}
+
+// Otherwise the merged file would silently lack the entries that could not be read.
+TEST(MergeSortedFiles, DamagedInputIsReported) {
+    Inputs inputs({sample(), sample()});
+    SimulatedDisk& damaged = inputs.disks.back();
+    std::size_t blocks_end = damaged.cached.size() - 200;  // roughly: before the index
+    for (std::size_t at = 0; at < blocks_end; at += 500) {
+        damaged.cached[at] ^= std::byte{1};
+        SimulatedDisk disk;
+        SimulatedFile output(disk);
+        auto done = merge_sorted_files(inputs.files, true, output);
+        ASSERT_FALSE(done) << at;
+        EXPECT_EQ(done.error().code, ErrorCode::corrupt);
+        damaged.cached[at] ^= std::byte{1};
+    }
+}
+
+TEST(MergeSortedFiles, OneFailedAppendIsReported) {
+    Inputs inputs({sample(), sample()});
+    int failing = 0;
+    for (;; ++failing) {
+        SimulatedDisk disk;
+        FailsOnce output(disk, failing);
+        bool written = merge_sorted_files(inputs.files, false, output).has_value();
+        ASSERT_EQ(written, !output.failed()) << failing;
+        if (written) break;
+    }
+    EXPECT_GT(failing, 3);
+
+    SimulatedDisk disk;
+    SimulatedFile output(disk);
+    disk.flush_fails = true;
+    EXPECT_FALSE(merge_sorted_files(inputs.files, false, output));
 }
 
 }  // namespace
