@@ -186,11 +186,11 @@ TEST(SortedFile, WorksOnARealFile) {
     ASSERT_NE(::mkdtemp(directory.data()), nullptr);
     auto entries = sample();
     {
-        auto file = open_file(directory + "/1.sst").value();
+        auto file = open_directory(directory).value()->create("1.sst").value();
         ASSERT_TRUE(write_sorted_file(*file, entries));
     }
     {
-        auto file = SortedFile::open(open_file(directory + "/1.sst").value());
+        auto file = SortedFile::open(open_directory(directory).value()->open("1.sst").value());
         ASSERT_TRUE(file);
         EXPECT_EQ(file->get("k9").value(), (Change{"k9", entries["k9"]}));
         EXPECT_EQ(file->list("k1").value(), matching(entries, "k1"));

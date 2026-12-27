@@ -24,6 +24,15 @@ public:
         steps_left = std::numeric_limits<int>::max();
     }
 
+    // Puts a file in place, already permanent.
+    void add(const std::string& name, std::vector<std::byte> bytes) {
+        auto disk = std::make_shared<SimulatedDisk>();
+        disk->cached = bytes;
+        disk->durable = std::move(bytes);
+        cached_[name] = disk;
+        durable_[name] = disk;
+    }
+
     SimulatedDisk& disk(const std::string& name) { return *cached_.at(name); }
 
     ostore::Result<std::vector<std::string>> list() override {
@@ -51,6 +60,12 @@ public:
         cached_.erase(from);
         if (!step()) return failure();
         return flush();
+    }
+
+    ostore::Result<void> flush() override {
+        if (!step()) return failure();
+        durable_ = cached_;
+        return {};
     }
 
     ostore::Result<void> remove(const std::string& name) override {
@@ -91,12 +106,6 @@ private:
         if (steps_left == 0) return false;
         --steps_left;
         return true;
-    }
-
-    ostore::Result<void> flush() {
-        if (!step()) return failure();
-        durable_ = cached_;
-        return {};
     }
 
     std::map<std::string, std::shared_ptr<SimulatedDisk>> cached_;

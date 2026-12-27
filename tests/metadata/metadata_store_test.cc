@@ -13,7 +13,8 @@
 #include <thread>
 #include <unistd.h>
 
-#include "simulated_file.h"
+#include "metadata/manifest.h"
+#include "simulated_directory.h"
 
 namespace ostore {
 namespace {
@@ -33,23 +34,24 @@ void apply(Model& model, const Change& change) {
 }
 
 Model contents(const MetadataStore& store) {
-    auto entries = store.list("");
+    auto entries = store.list("").value();
     return Model(entries.begin(), entries.end());
 }
 
-auto open_simulated(SimulatedDisk& disk) {
-    return MetadataStore::open(std::make_unique<SimulatedFile>(disk));
+auto open_simulated(std::shared_ptr<SimulatedDirectory> directory) {
+    return MetadataStore::open(std::move(directory));
+}
+
+// A directory whose manifest names log-1 and nothing else.
+std::shared_ptr<SimulatedDirectory> directory_with(std::vector<std::byte> log) {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    directory->add("log-1", std::move(log));
+    EXPECT_TRUE(write_manifest(*directory, {1, {}}));
+    return directory;
 }
 
 Result<void> commit(MetadataStore& store, const Change& change) {
     return change.value ? store.put(change.name, *change.value) : store.remove(change.name);
-}
-
-SimulatedDisk disk_with(std::vector<std::byte> bytes) {
-    SimulatedDisk disk;
-    disk.cached = bytes;
-    disk.durable = std::move(bytes);
-    return disk;
 }
 
 constexpr std::uint32_t kLogId = 12345;
@@ -101,8 +103,8 @@ TEST(Log, LargestRecordReadsBackAndLargerIsRefused) {
 }
 
 TEST(Store, ReadsListsAndDeletes) {
-    SimulatedDisk disk;
-    auto store = open_simulated(disk).value();
+    auto directory = std::make_shared<SimulatedDirectory>();
+    auto store = open_simulated(directory).value();
     for (const Change& change : kChanges) ASSERT_TRUE(commit(*store, change));
 
     EXPECT_EQ(store->get("logs/b"), "22");
@@ -111,56 +113,32 @@ TEST(Store, ReadsListsAndDeletes) {
     EXPECT_EQ(store->get("missing"), std::nullopt);
     std::vector<std::pair<std::string, std::string>> expected = {{"logs/b", "22"},
                                                                  {"logs/c", "333"}};
-    EXPECT_EQ(store->list("logs/"), expected);
+    EXPECT_EQ(store->list("logs/").value(), expected);
 }
 
 // Invariants 2 and 4: a log cut off anywhere recovers every complete record and nothing else.
 TEST(Crash, LogCutAtEveryByte) {
     auto log = sample_log();
-    for (std::size_t cut = 0; cut <= log.bytes.size(); ++cut) {
+    for (std::size_t cut = kLogHeaderSize; cut <= log.bytes.size(); ++cut) {
         SCOPED_TRACE(cut);
         Model expected;
         for (std::size_t i = 0; i < kChanges.size(); ++i) {
             if (log.ends[i] <= cut) apply(expected, kChanges[i]);
         }
-        auto disk = disk_with({log.bytes.begin(), log.bytes.begin() + std::ptrdiff_t(cut)});
+        auto directory = directory_with({log.bytes.begin(), log.bytes.begin() + std::ptrdiff_t(cut)});
 
-        auto store = open_simulated(disk);
+        auto store = open_simulated(directory);
         ASSERT_TRUE(store);
         EXPECT_EQ(contents(**store), expected);
 
         // The store must still work, including after another restart.
         ASSERT_TRUE((*store)->put("after", "crash"));
         expected["after"] = "crash";
-        disk.lose_power();
-        auto reopened = open_simulated(disk);
+        directory->lose_power(0, false);
+        auto reopened = open_simulated(directory);
         ASSERT_TRUE(reopened);
         EXPECT_EQ(contents(**reopened), expected);
     }
-}
-
-TEST(Crash, CreatingTheLogCanStopAtEveryByte) {
-    for (std::size_t kept = 0; kept <= kLogHeaderSize; ++kept) {
-        SCOPED_TRACE(kept);
-        SimulatedDisk disk;
-        disk.append_fails_after = kept;
-        ASSERT_FALSE(open_simulated(disk));
-        disk.lose_power(kept);
-        ASSERT_EQ(disk.durable.size(), kept);
-
-        auto store = open_simulated(disk);
-        ASSERT_TRUE(store);
-        ASSERT_TRUE((*store)->put("a", "1"));
-        disk.lose_power();
-        EXPECT_EQ(contents(*open_simulated(disk).value()), (Model{{"a", "1"}}));
-    }
-}
-
-TEST(Log, EachLogGetsItsOwnId) {
-    SimulatedDisk first, second;
-    ASSERT_TRUE(open_simulated(first));
-    ASSERT_TRUE(open_simulated(second));
-    EXPECT_NE(recover(first.durable)->log_id, recover(second.durable)->log_id);
 }
 
 // A client can store bytes that look like a log record. If a crash cuts off the record holding
@@ -168,17 +146,17 @@ TEST(Log, EachLogGetsItsOwnId) {
 TEST(Crash, CutOffRecordContainingARecord) {
     auto inner = encode({"x", "y"}, kLogId).value();
     std::string value(reinterpret_cast<const char*>(inner.data()), inner.size());
-    SimulatedDisk disk;
-    auto store = open_simulated(disk).value();
+    auto directory = std::make_shared<SimulatedDirectory>();
+    auto store = open_simulated(directory).value();
     ASSERT_TRUE(store->put("a", "1"));
-    std::size_t start = disk.durable.size();
+    std::size_t start = directory->disk("log-1").durable.size();
     ASSERT_TRUE(store->put("b", value + "tail"));
-    auto log = disk.durable;
+    auto log = directory->disk("log-1").durable;
 
     for (std::size_t cut = start; cut < log.size(); ++cut) {
         SCOPED_TRACE(cut);
-        auto cut_disk = disk_with({log.begin(), log.begin() + std::ptrdiff_t(cut)});
-        auto reopened = open_simulated(cut_disk);
+        auto cut_directory = directory_with({log.begin(), log.begin() + std::ptrdiff_t(cut)});
+        auto reopened = open_simulated(cut_directory);
         ASSERT_TRUE(reopened) << reopened.error().message;
         EXPECT_EQ(contents(**reopened), (Model{{"a", "1"}}));
     }
@@ -192,11 +170,11 @@ TEST(Damage, AnyBitBeforeTheLastRecordIsDetected) {
         SCOPED_TRACE(bit);
         auto damaged = log.bytes;
         damaged[bit / 8] ^= std::byte(1 << (bit % 8));
-        auto disk = disk_with(damaged);
-        auto store = open_simulated(disk);
+        auto directory = directory_with(damaged);
+        auto store = open_simulated(directory);
         ASSERT_FALSE(store);
         EXPECT_EQ(store.error().code, ErrorCode::corrupt);
-        EXPECT_EQ(disk.cached, damaged) << "a damaged log must be left as it was";
+        EXPECT_EQ(directory->disk("log-1").cached, damaged) << "a damaged log must be left as it was";
     }
 }
 
@@ -204,8 +182,8 @@ TEST(Damage, AnyBitBeforeTheLastRecordIsDetected) {
 TEST(Damage, InTheLastRecordLooksLikeACrash) {
     auto log = sample_log();
     log.bytes.back() ^= std::byte{1};
-    auto disk = disk_with(log.bytes);
-    auto store = open_simulated(disk);
+    auto directory = directory_with(log.bytes);
+    auto store = open_simulated(directory);
     ASSERT_TRUE(store);
     EXPECT_EQ((*store)->get("logs/c"), std::nullopt);
     EXPECT_EQ((*store)->get("logs/b"), "22");
@@ -221,41 +199,41 @@ TEST(Crash, ZerosAtTheEndAreNotRecords) {
 
 // Invariants 1 and 3: a change is acknowledged and visible only after a successful flush.
 TEST(Failure, FailedFlushIsNotAcknowledgedOrVisible) {
-    SimulatedDisk disk;
-    auto store = open_simulated(disk).value();
+    auto directory = std::make_shared<SimulatedDirectory>();
+    auto store = open_simulated(directory).value();
     ASSERT_TRUE(store->put("a", "old"));
 
-    disk.flush_fails = true;
+    directory->disk("log-1").flush_fails = true;
     auto failed = store->put("a", "new");
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().code, ErrorCode::io);
     EXPECT_EQ(store->get("a"), "old");
 
     // Invariant 6: changes stay refused even if the disk seems to recover.
-    disk.flush_fails = false;
+    directory->disk("log-1").flush_fails = false;
     auto refused = store->put("b", "x");
     ASSERT_FALSE(refused);
     EXPECT_EQ(refused.error().code, ErrorCode::read_only);
 
-    disk.lose_power();
-    EXPECT_EQ(contents(*open_simulated(disk).value()), (Model{{"a", "old"}}));
+    directory->lose_power(0, false);
+    EXPECT_EQ(contents(*open_simulated(directory).value()), (Model{{"a", "old"}}));
 }
 
 TEST(Failure, AppendStoppedAtEveryByte) {
     std::size_t size = encode({"a", "new"}, kLogId)->size();
     for (std::size_t kept = 0; kept <= size; ++kept) {
         SCOPED_TRACE(kept);
-        SimulatedDisk disk;
-        auto store = open_simulated(disk).value();
+        auto directory = std::make_shared<SimulatedDirectory>();
+        auto store = open_simulated(directory).value();
         ASSERT_TRUE(store->put("a", "old"));
-        disk.append_fails_after = kept;
+        directory->disk("log-1").append_fails_after = kept;
         ASSERT_FALSE(store->put("a", "new"));
-        disk.append_fails_after.reset();
+        directory->disk("log-1").append_fails_after.reset();
         ASSERT_FALSE(store->put("b", "x"));
         EXPECT_EQ(store->get("a"), "old");
 
         // Restart without a power failure: the change is fully there or not there at all.
-        auto reopened = open_simulated(disk);
+        auto reopened = open_simulated(directory);
         ASSERT_TRUE(reopened);
         EXPECT_EQ((*reopened)->get("a"), kept == size ? "new" : "old");
     }
@@ -264,16 +242,16 @@ TEST(Failure, AppendStoppedAtEveryByte) {
 // Invariant 3 across restarts: an unflushed record found in the log becomes visible, so it
 // must be made permanent first.
 TEST(Crash, RecoveredChangeSurvivesALaterPowerFailure) {
-    SimulatedDisk disk;
-    auto store = open_simulated(disk).value();
-    disk.flush_fails = true;
+    auto directory = std::make_shared<SimulatedDirectory>();
+    auto store = open_simulated(directory).value();
+    directory->disk("log-1").flush_fails = true;
     ASSERT_FALSE(store->put("a", "1"));
-    EXPECT_FALSE(open_simulated(disk)) << "must not open if the flush fails";
+    EXPECT_FALSE(open_simulated(directory)) << "must not open if the flush fails";
 
-    disk.flush_fails = false;
-    ASSERT_EQ(open_simulated(disk).value()->get("a"), "1");
-    disk.lose_power();
-    EXPECT_EQ(open_simulated(disk).value()->get("a"), "1");
+    directory->disk("log-1").flush_fails = false;
+    ASSERT_EQ(open_simulated(directory).value()->get("a"), "1");
+    directory->lose_power(0, false);
+    EXPECT_EQ(open_simulated(directory).value()->get("a"), "1");
 }
 
 // Random changes, failures and power losses, compared with a plain map.
@@ -282,8 +260,8 @@ TEST(Crash, RandomOperationsMatchAModel) {
         SCOPED_TRACE(seed);
         std::mt19937 random(seed);
         auto pick = [&](unsigned limit) { return random() % limit; };
-        SimulatedDisk disk;
-        auto store = open_simulated(disk).value();
+        auto directory = std::make_shared<SimulatedDirectory>();
+        auto store = open_simulated(directory).value();
         Model model;
 
         for (int step = 0; step < 200; ++step) {
@@ -291,8 +269,8 @@ TEST(Crash, RandomOperationsMatchAModel) {
             if (pick(3) != 0) change.value = std::string(pick(30), char('a' + pick(26)));
 
             unsigned fault = pick(20);
-            if (fault == 0) disk.flush_fails = true;
-            if (fault == 1) disk.append_fails_after = pick(40);
+            if (fault == 0) directory->disk("log-1").flush_fails = true;
+            if (fault == 1) directory->disk("log-1").append_fails_after = pick(40);
             bool acknowledged = commit(*store, change).has_value();
             ASSERT_EQ(acknowledged, fault > 1);
             if (acknowledged) apply(model, change);
@@ -300,8 +278,8 @@ TEST(Crash, RandomOperationsMatchAModel) {
 
             if (!acknowledged || pick(20) == 0) {
                 store.reset();
-                disk.lose_power(pick(60));
-                auto reopened = open_simulated(disk);
+                directory->lose_power(pick(60), pick(2));
+                auto reopened = open_simulated(directory);
                 ASSERT_TRUE(reopened);
                 store = std::move(*reopened);
                 // The change in progress may have survived, but only as a whole.
@@ -312,9 +290,290 @@ TEST(Crash, RandomOperationsMatchAModel) {
     }
 }
 
-TEST(Threads, ConcurrentChangesAllSurvive) {
+// Loses power, or only kills the process, after every step of creating a store.
+TEST(Create, CanStopAnywhere) {
+    enum { kKillProcess, kLosePower, kLosePowerKeepNames };
+    bool finished = false;
+    for (int steps = 0; !finished; ++steps) {
+        for (int how : {kKillProcess, kLosePower, kLosePowerKeepNames}) {
+            for (std::size_t kept = 0; kept <= 40; ++kept) {
+                SCOPED_TRACE(testing::Message() << steps << " steps, way " << how << ", " << kept);
+                auto directory = std::make_shared<SimulatedDirectory>();
+                directory->steps_left = steps;
+                finished = open_simulated(directory).has_value();
+                if (how == kKillProcess) {
+                    directory->steps_left = std::numeric_limits<int>::max();
+                } else {
+                    directory->lose_power(kept, how == kLosePowerKeepNames);
+                }
+
+                auto store = open_simulated(directory);
+                ASSERT_TRUE(store) << store.error().message;
+                ASSERT_TRUE((*store)->put("a", "1"));
+                directory->lose_power(0, false);
+                auto reopened = open_simulated(directory);
+                ASSERT_TRUE(reopened) << reopened.error().message;
+                ASSERT_EQ(contents(**reopened), (Model{{"a", "1"}}));
+            }
+        }
+    }
+}
+
+TEST(Create, EachLogGetsItsOwnId) {
+    auto first = std::make_shared<SimulatedDirectory>();
+    auto second = std::make_shared<SimulatedDirectory>();
+    ASSERT_TRUE(open_simulated(first));
+    ASSERT_TRUE(open_simulated(second));
+    EXPECT_NE(recover(first->disk("log-1").durable)->log_id,
+              recover(second->disk("log-1").durable)->log_id);
+}
+
+std::vector<std::byte> log_bytes(const std::vector<Change>& changes, std::uint32_t id) {
+    auto bytes = encode_log_header(id);
+    for (const Change& change : changes) {
+        auto record = encode(change, id).value();
+        bytes.insert(bytes.end(), record.begin(), record.end());
+    }
+    return bytes;
+}
+
+std::vector<std::byte> sorted_file_bytes(const Entries& entries) {
     SimulatedDisk disk;
-    auto store = open_simulated(disk).value();
+    SimulatedFile file(disk);
+    EXPECT_TRUE(write_sorted_file(file, entries));
+    return disk.durable;
+}
+
+// Two sorted files and three logs, where newer files replace and delete older entries.
+std::shared_ptr<SimulatedDirectory> several_files() {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    directory->add("3.sst", sorted_file_bytes({{"a", "3"}, {"b", "3"}, {"c", "3"}, {"d", "3"}}));
+    directory->add("5.sst", sorted_file_bytes({{"b", "5"}, {"c", std::nullopt}, {"e", "5"}}));
+    directory->add("log-7", log_bytes({{"d", std::nullopt}, {"f", "7"}, {"g", "7"}}, 70));
+    directory->add("log-8", log_bytes({{"c", "8"}, {"f", "8"}}, 80));
+    directory->add("log-9", log_bytes({{"g", std::nullopt}, {"h", "9"}}, 90));
+    EXPECT_TRUE(write_manifest(*directory, {7, {3, 5}}));
+    return directory;
+}
+const Model kSeveralFiles = {{"a", "3"}, {"b", "5"}, {"c", "8"}, {"e", "5"}, {"f", "8"}, {"h", "9"}};
+
+void expect_refused(std::shared_ptr<SimulatedDirectory> directory, const std::string& message) {
+    auto before = directory->list().value();
+    auto store = open_simulated(directory);
+    ASSERT_FALSE(store) << "should fail with: " << message;
+    EXPECT_EQ(store.error().code, ErrorCode::corrupt);
+    EXPECT_NE(store.error().message.find(message), std::string::npos) << store.error().message;
+    EXPECT_EQ(directory->list().value(), before) << "a damaged store must be left as it was";
+}
+
+TEST(Files, NewerFilesWin) {
+    auto directory = several_files();
+    auto store = open_simulated(directory).value();
+    EXPECT_EQ(contents(*store), kSeveralFiles);
+    for (std::string name : {"a", "b", "c", "d", "e", "f", "g", "h", "i"}) {
+        auto expected = kSeveralFiles.find(name);
+        std::optional<std::string> value;
+        if (expected != kSeveralFiles.end()) value = expected->second;
+        EXPECT_EQ(store->get(name).value(), value) << name;
+    }
+
+    // Changes go to the newest log, and can hide what is in a sorted file.
+    ASSERT_TRUE(store->remove("a"));
+    ASSERT_TRUE(store->put("d", "new"));
+    directory->lose_power(0, false);
+    store = open_simulated(directory).value();
+    EXPECT_EQ(store->get("a").value(), std::nullopt);
+    EXPECT_EQ(store->get("d").value(), "new");
+}
+
+TEST(Files, RandomFilesMatchAMap) {
+    for (unsigned seed = 0; seed < 200; ++seed) {
+        SCOPED_TRACE(seed);
+        std::mt19937 random(seed);
+        auto pick = [&](unsigned limit) { return random() % limit; };
+        auto random_change = [&] {
+            Change change{std::string(1, char('a' + pick(3))) + std::to_string(pick(20)), {}};
+            if (pick(3) != 0) change.value = std::string(pick(400), char('a' + pick(26)));
+            return change;
+        };
+        auto directory = std::make_shared<SimulatedDirectory>();
+        Manifest manifest{pick(5) + 1, {}};
+        Model model;
+        for (unsigned i = pick(4); i > 0; --i) {
+            Entries entries;
+            for (unsigned j = pick(40); j > 0; --j) {
+                Change change = random_change();
+                entries.insert_or_assign(change.name, change.value);
+            }
+            for (const auto& [name, value] : entries) apply(model, {name, value});
+            // Not in number order: only the manifest says which file is newer.
+            std::uint64_t number = 10 * i + pick(10);
+            manifest.sorted_files.push_back(number);
+            directory->add(std::to_string(number) + ".sst", sorted_file_bytes(entries));
+        }
+        unsigned logs = pick(3) + 1;
+        for (unsigned i = 0; i < logs; ++i) {
+            std::vector<Change> changes;
+            for (unsigned j = pick(20); j > 0; --j) changes.push_back(random_change());
+            for (const Change& change : changes) apply(model, change);
+            directory->add("log-" + std::to_string(manifest.first_log + i), log_bytes(changes, i));
+        }
+        ASSERT_TRUE(write_manifest(*directory, manifest));
+
+        auto store = open_simulated(directory);
+        ASSERT_TRUE(store) << store.error().message;
+        ASSERT_EQ(contents(**store), model);
+        for (int i = 0; i < 100; ++i) {
+            std::string name = random_change().name;
+            auto expected = model.find(name);
+            std::optional<std::string> value;
+            if (expected != model.end()) value = expected->second;
+            ASSERT_EQ((*store)->get(name).value(), value) << name;
+        }
+        Model with_prefix;
+        for (const auto& [name, value] : model) {
+            if (name.starts_with("b1")) with_prefix[name] = value;
+        }
+        auto listed = (*store)->list("b1").value();
+        ASSERT_EQ(Model(listed.begin(), listed.end()), with_prefix);
+    }
+}
+
+TEST(Files, MissingFilesAreDetected) {
+    for (std::string name : {"3.sst", "5.sst", "log-7", "log-8"}) {
+        auto directory = several_files();
+        ASSERT_TRUE(directory->remove(name));
+        expect_refused(directory, name + " is missing");
+    }
+    auto directory = several_files();
+    ASSERT_TRUE(directory->remove("MANIFEST"));
+    expect_refused(directory, "the manifest is missing");
+
+    directory = directory_with(log_bytes(kChanges, 1));
+    ASSERT_TRUE(directory->remove("log-1"));
+    expect_refused(directory, "log-1 is missing");
+}
+
+// Known limit: the manifest does not name the logs after the first one.
+TEST(Files, MissingNewestLogIsNotDetected) {
+    auto directory = several_files();
+    ASSERT_TRUE(directory->remove("log-9"));
+    auto store = open_simulated(directory);
+    ASSERT_TRUE(store);
+    EXPECT_EQ((*store)->get("h").value(), std::nullopt);
+}
+
+TEST(Files, DamagedFilesAreDetected) {
+    for (std::string name : {"3.sst", "5.sst", "log-7", "log-8", "MANIFEST"}) {
+        SCOPED_TRACE(name);
+        std::size_t size = several_files()->disk(name).cached.size();
+        std::string message = name == "MANIFEST" ? "damaged manifest" : name;
+        for (std::size_t at = 0; at < size; ++at) {
+            auto directory = several_files();
+            directory->disk(name).cached[at] ^= std::byte{4};
+            expect_refused(directory, message);
+        }
+        // Cut at the end of a record, a log looks complete. That is a known limit too.
+        if (name.starts_with("log")) continue;
+        for (std::size_t at = 0; at < size; ++at) {
+            auto directory = several_files();
+            directory->disk(name).cached.resize(at);
+            expect_refused(directory, message);
+        }
+    }
+}
+
+// Invariant 4 of step 2: only the newest log may end in an unfinished record.
+TEST(Files, OnlyTheNewestLogMayBeUnfinished) {
+    auto older = several_files();
+    older->disk("log-8").cached.pop_back();
+    expect_refused(older, "log-8: damaged end");
+
+    auto sizes = several_files();
+    std::size_t size = sizes->disk("log-9").cached.size();
+    for (std::size_t cut = 0; cut <= size; ++cut) {
+        SCOPED_TRACE(cut);
+        auto directory = several_files();
+        directory->add("log-9", {sizes->disk("log-9").cached.begin(),
+                                 sizes->disk("log-9").cached.begin() + std::ptrdiff_t(cut)});
+        auto store = open_simulated(directory);
+        ASSERT_TRUE(store) << store.error().message;
+        EXPECT_EQ((*store)->get("f").value(), "8");
+        EXPECT_EQ((*store)->get("h").value().has_value(), cut == size);
+        ASSERT_TRUE((*store)->put("after", "crash"));
+        directory->lose_power(0, false);
+        EXPECT_EQ(open_simulated(directory).value()->get("after").value(), "crash");
+    }
+
+    // The first log's header was permanent before the manifest named it.
+    for (std::size_t kept = 0; kept < kLogHeaderSize; ++kept) {
+        auto header = encode_log_header(1);
+        header.resize(kept);
+        expect_refused(directory_with(header), "log-1: damaged log header");
+    }
+}
+
+TEST(Files, WithoutAManifestOnlyAnUnusedLogIsAccepted) {
+    auto with = [](const std::string& name, std::vector<std::byte> bytes) {
+        auto directory = std::make_shared<SimulatedDirectory>();
+        directory->add(name, std::move(bytes));
+        return directory;
+    };
+    expect_refused(with("log-1", log_bytes({{"a", "1"}}, 1)), "log-1 has data");
+    expect_refused(with("log-2", encode_log_header(1)), "the manifest is missing");
+    expect_refused(with("1.sst", sorted_file_bytes({})), "the manifest is missing");
+    EXPECT_TRUE(open_simulated(with("log-1", encode_log_header(1))));
+}
+
+std::shared_ptr<SimulatedDirectory> with_leftovers() {
+    auto directory = several_files();
+    directory->add("log-6", log_bytes({{"a", "old"}, {"z", "old"}}, 60));
+    directory->add("8.sst", {std::byte{1}});
+    directory->add("MANIFEST.tmp", {std::byte{1}});
+    directory->add("notes-1.txt", {});
+    directory->add("log-07", {});
+    auto newest = log_bytes({{"g", std::nullopt}, {"h", "9"}, {"y", "unfinished"}}, 90);
+    newest.pop_back();
+    directory->add("log-9", newest);
+    return directory;
+}
+
+TEST(Files, LeftoversAreRemovedAndOtherFilesKept) {
+    auto directory = with_leftovers();
+    EXPECT_EQ(contents(*open_simulated(directory).value()), kSeveralFiles);
+    std::vector<std::string> expected = {"3.sst", "5.sst", "MANIFEST", "MANIFEST.tmp", "log-07",
+                                         "log-7", "log-8", "log-9",    "notes-1.txt"};
+    EXPECT_EQ(directory->list().value(), expected);
+}
+
+TEST(Files, OpeningCanStopAnywhere) {
+    bool finished = false;
+    for (int steps = 0; !finished; ++steps) {
+        for (bool keep_names : {false, true}) {
+            SCOPED_TRACE(testing::Message() << steps << " steps, names " << keep_names);
+            auto directory = with_leftovers();
+            directory->steps_left = steps;
+            finished = open_simulated(directory).has_value();
+            directory->lose_power(0, keep_names);
+            auto store = open_simulated(directory);
+            ASSERT_TRUE(store) << store.error().message;
+            ASSERT_EQ(contents(**store), kSeveralFiles);
+        }
+    }
+}
+
+TEST(Files, ReadErrorsAreReported) {
+    auto directory = several_files();
+    auto store = open_simulated(directory).value();
+    directory->disk("3.sst").cached[0] ^= std::byte{1};
+    EXPECT_FALSE(store->get("a"));
+    EXPECT_FALSE(store->list(""));
+    EXPECT_EQ(store->get("b").value(), "5") << "found in a newer file";
+}
+
+TEST(Threads, ConcurrentChangesAllSurvive) {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    auto store = open_simulated(directory).value();
     {
         std::vector<std::jthread> threads;
         for (int t = 0; t < 4; ++t) {
@@ -323,13 +582,13 @@ TEST(Threads, ConcurrentChangesAllSurvive) {
                     std::string name = std::to_string(t) + "/" + std::to_string(i);
                     EXPECT_TRUE(store->put(name, name));
                     EXPECT_EQ(store->get(name), name);
-                    store->list(std::to_string(t));
+                    EXPECT_TRUE(store->list(std::to_string(t)));
                 }
             });
         }
     }
-    disk.lose_power();
-    EXPECT_EQ(contents(*open_simulated(disk).value()).size(), 800u);
+    directory->lose_power(0, false);
+    EXPECT_EQ(contents(*open_simulated(directory).value()).size(), 800u);
 }
 
 // The tests below use real files.
@@ -339,7 +598,7 @@ protected:
         std::string pattern = testing::TempDir() + "ostore-XXXXXX";
         ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
         directory_ = pattern;
-        path_ = directory_ + "/log";
+        path_ = directory_ + "/log-1";
     }
     void TearDown() override { std::filesystem::remove_all(directory_); }
 
@@ -348,19 +607,12 @@ protected:
 };
 
 TEST_F(LinuxFileTest, RecoversAndRemovesAnUnfinishedRecord) {
-    ASSERT_TRUE(MetadataStore::open(open_file(path_).value()).value()->put("a", "1"));
+    ASSERT_TRUE(MetadataStore::open(open_directory(directory_).value()).value()->put("a", "1"));
     auto size = std::filesystem::file_size(path_);
     std::ofstream(path_, std::ios::app) << "unfinished";
 
-    EXPECT_EQ(MetadataStore::open(open_file(path_).value()).value()->get("a"), "1");
+    EXPECT_EQ(MetadataStore::open(open_directory(directory_).value()).value()->get("a"), "1");
     EXPECT_EQ(std::filesystem::file_size(path_), size);
-}
-
-TEST_F(LinuxFileTest, RefusesASecondOpenAndAMissingDirectory) {
-    auto first = open_file(path_);
-    ASSERT_TRUE(first);
-    EXPECT_FALSE(open_file(path_));
-    EXPECT_FALSE(open_file(directory_ + "/missing/log"));
 }
 
 // Kills a process while it writes, then checks that everything it acknowledged is there.
@@ -374,7 +626,7 @@ TEST_F(LinuxFileTest, AcknowledgedChangesSurviveKill) {
         ASSERT_GE(child, 0);
         if (child == 0) {
             ::close(pipe_ends[0]);
-            auto store = MetadataStore::open(open_file(path_).value()).value();
+            auto store = MetadataStore::open(open_directory(directory_).value()).value();
             for (int i = acknowledged;; ++i) {
                 if (!store->put(std::to_string(i), "value")) ::_exit(1);
                 if (::write(pipe_ends[1], &i, sizeof i) != sizeof i) ::_exit(1);
@@ -391,7 +643,7 @@ TEST_F(LinuxFileTest, AcknowledgedChangesSurviveKill) {
         ::close(pipe_ends[0]);
         acknowledged = last + 1;
 
-        auto store = MetadataStore::open(open_file(path_).value());
+        auto store = MetadataStore::open(open_directory(directory_).value());
         ASSERT_TRUE(store);
         for (int i = 0; i < acknowledged; ++i) {
             ASSERT_EQ((*store)->get(std::to_string(i)), "value") << i;

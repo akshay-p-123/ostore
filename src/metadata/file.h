@@ -36,10 +36,6 @@ public:
     [[nodiscard]] virtual Result<void> truncate(std::uint64_t size) = 0;
 };
 
-// Opens or creates a file on Linux. When this returns, the file's name is on permanent
-// storage and no other process has the file open through this function.
-[[nodiscard]] Result<std::unique_ptr<File>> open_file(const std::string& path);
-
 // The files of one store. Names are plain file names, without a path.
 class Directory {
 public:
@@ -58,7 +54,10 @@ public:
     // file or the new one. On success, it is permanently the new one.
     [[nodiscard]] virtual Result<void> replace(const std::string& from, const std::string& to) = 0;
 
-    // Deletes a file. It may come back after a power failure.
+    // Makes all earlier changes to the names permanent.
+    [[nodiscard]] virtual Result<void> flush() = 0;
+
+    // Deletes a file. It may come back after a power failure, until a flush.
     [[nodiscard]] virtual Result<void> remove(const std::string& name) = 0;
 };
 

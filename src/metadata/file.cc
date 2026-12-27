@@ -144,17 +144,16 @@ public:
         return {};
     }
 
+    Result<void> flush() override {
+        if (::fsync(fd_.get()) != 0) return io_error("fsync directory " + path_);
+        return {};
+    }
+
 private:
     Result<std::unique_ptr<File>> open_with(const std::string& name, int flags) {
         Descriptor fd(::openat(fd_.get(), name.c_str(), O_RDWR | O_APPEND | O_CLOEXEC | flags, 0644));
         if (fd.get() < 0) return io_error("open " + name);
         return std::make_unique<LinuxFile>(std::move(fd));
-    }
-
-    // Makes changes to the names permanent.
-    Result<void> flush() {
-        if (::fsync(fd_.get()) != 0) return io_error("fsync directory " + path_);
-        return {};
     }
 
     Descriptor fd_;
@@ -168,23 +167,6 @@ Result<std::unique_ptr<Directory>> open_directory(const std::string& path) {
     if (fd.get() < 0) return io_error("open directory " + path);
     if (::flock(fd.get(), LOCK_EX | LOCK_NB) != 0) return io_error("lock " + path);
     return std::make_unique<LinuxDirectory>(std::move(fd), path);
-}
-
-Result<std::unique_ptr<File>> open_file(const std::string& path) {
-    Descriptor fd(::open(path.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
-    if (fd.get() < 0) return io_error("open " + path);
-    // Two processes adding to one log would each miss the other's changes.
-    if (::flock(fd.get(), LOCK_EX | LOCK_NB) != 0) return io_error("lock " + path);
-
-    // The file's name lives in its directory, which needs its own flush. Do this even if the
-    // file already existed: an earlier run may have crashed between creating and flushing.
-    std::string parent = std::filesystem::path(path).parent_path().string();
-    if (parent.empty()) parent = ".";
-    Descriptor directory(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (directory.get() < 0) return io_error("open directory " + parent);
-    if (::fsync(directory.get()) != 0) return io_error("fsync directory " + parent);
-
-    return std::make_unique<LinuxFile>(std::move(fd));
 }
 
 }  // namespace ostore
