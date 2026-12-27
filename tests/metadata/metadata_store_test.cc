@@ -2,12 +2,16 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <random>
+#include <semaphore>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
@@ -38,15 +42,16 @@ Model contents(const MetadataStore& store) {
     return Model(entries.begin(), entries.end());
 }
 
-auto open_simulated(std::shared_ptr<SimulatedDirectory> directory) {
-    return MetadataStore::open(std::move(directory));
+auto open_simulated(std::shared_ptr<SimulatedDirectory> directory,
+                    std::size_t log_limit = MetadataStore::kDefaultLogLimit) {
+    return MetadataStore::open(std::move(directory), log_limit);
 }
 
 // A directory whose manifest names log-1 and nothing else.
 std::shared_ptr<SimulatedDirectory> directory_with(std::vector<std::byte> log) {
     auto directory = std::make_shared<SimulatedDirectory>();
     directory->add("log-1", std::move(log));
-    EXPECT_TRUE(write_manifest(*directory, {1, {}}));
+    EXPECT_TRUE(write_manifest(*directory, {1, 1, {}}));
     return directory;
 }
 
@@ -299,10 +304,10 @@ TEST(Create, CanStopAnywhere) {
             for (std::size_t kept = 0; kept <= 40; ++kept) {
                 SCOPED_TRACE(testing::Message() << steps << " steps, way " << how << ", " << kept);
                 auto directory = std::make_shared<SimulatedDirectory>();
-                directory->steps_left = steps;
+                directory->fail_after(steps);
                 finished = open_simulated(directory).has_value();
                 if (how == kKillProcess) {
-                    directory->steps_left = std::numeric_limits<int>::max();
+                    directory->stop_failing();
                 } else {
                     directory->lose_power(kept, how == kLosePowerKeepNames);
                 }
@@ -352,7 +357,7 @@ std::shared_ptr<SimulatedDirectory> several_files() {
     directory->add("log-7", log_bytes({{"d", std::nullopt}, {"f", "7"}, {"g", "7"}}, 70));
     directory->add("log-8", log_bytes({{"c", "8"}, {"f", "8"}}, 80));
     directory->add("log-9", log_bytes({{"g", std::nullopt}, {"h", "9"}}, 90));
-    EXPECT_TRUE(write_manifest(*directory, {7, {3, 5}}));
+    EXPECT_TRUE(write_manifest(*directory, {7, 9, {3, 5}}));
     return directory;
 }
 const Model kSeveralFiles = {{"a", "3"}, {"b", "5"}, {"c", "8"}, {"e", "5"}, {"f", "8"}, {"h", "9"}};
@@ -397,7 +402,7 @@ TEST(Files, RandomFilesMatchAMap) {
             return change;
         };
         auto directory = std::make_shared<SimulatedDirectory>();
-        Manifest manifest{pick(5) + 1, {}};
+        Manifest manifest{pick(5) + 1, 0, {}};
         Model model;
         for (unsigned i = pick(4); i > 0; --i) {
             Entries entries;
@@ -412,6 +417,7 @@ TEST(Files, RandomFilesMatchAMap) {
             directory->add(std::to_string(number) + ".sst", sorted_file_bytes(entries));
         }
         unsigned logs = pick(3) + 1;
+        manifest.last_log = manifest.first_log + logs - 1;
         for (unsigned i = 0; i < logs; ++i) {
             std::vector<Change> changes;
             for (unsigned j = pick(20); j > 0; --j) changes.push_back(random_change());
@@ -440,7 +446,7 @@ TEST(Files, RandomFilesMatchAMap) {
 }
 
 TEST(Files, MissingFilesAreDetected) {
-    for (std::string name : {"3.sst", "5.sst", "log-7", "log-8"}) {
+    for (std::string name : {"3.sst", "5.sst", "log-7", "log-8", "log-9"}) {
         auto directory = several_files();
         ASSERT_TRUE(directory->remove(name));
         expect_refused(directory, name + " is missing");
@@ -452,15 +458,6 @@ TEST(Files, MissingFilesAreDetected) {
     directory = directory_with(log_bytes(kChanges, 1));
     ASSERT_TRUE(directory->remove("log-1"));
     expect_refused(directory, "log-1 is missing");
-}
-
-// Known limit: the manifest does not name the logs after the first one.
-TEST(Files, MissingNewestLogIsNotDetected) {
-    auto directory = several_files();
-    ASSERT_TRUE(directory->remove("log-9"));
-    auto store = open_simulated(directory);
-    ASSERT_TRUE(store);
-    EXPECT_EQ((*store)->get("h").value(), std::nullopt);
 }
 
 TEST(Files, DamagedFilesAreDetected) {
@@ -496,6 +493,10 @@ TEST(Files, OnlyTheNewestLogMayBeUnfinished) {
         auto directory = several_files();
         directory->add("log-9", {sizes->disk("log-9").cached.begin(),
                                  sizes->disk("log-9").cached.begin() + std::ptrdiff_t(cut)});
+        if (cut < kLogHeaderSize) {
+            expect_refused(directory, "log-9: damaged log header");
+            continue;
+        }
         auto store = open_simulated(directory);
         ASSERT_TRUE(store) << store.error().message;
         EXPECT_EQ((*store)->get("f").value(), "8");
@@ -505,12 +506,6 @@ TEST(Files, OnlyTheNewestLogMayBeUnfinished) {
         EXPECT_EQ(open_simulated(directory).value()->get("after").value(), "crash");
     }
 
-    // The first log's header was permanent before the manifest named it.
-    for (std::size_t kept = 0; kept < kLogHeaderSize; ++kept) {
-        auto header = encode_log_header(1);
-        header.resize(kept);
-        expect_refused(directory_with(header), "log-1: damaged log header");
-    }
 }
 
 TEST(Files, WithoutAManifestOnlyAnUnusedLogIsAccepted) {
@@ -525,9 +520,16 @@ TEST(Files, WithoutAManifestOnlyAnUnusedLogIsAccepted) {
     EXPECT_TRUE(open_simulated(with("log-1", encode_log_header(1))));
 }
 
+TEST(Files, UnnamedNewerLogMustBeEmpty) {
+    auto directory = several_files();
+    directory->add("log-10", log_bytes({{"a", "1"}}, 100));
+    expect_refused(directory, "log-10 has data");
+}
+
 std::shared_ptr<SimulatedDirectory> with_leftovers() {
     auto directory = several_files();
     directory->add("log-6", log_bytes({{"a", "old"}, {"z", "old"}}, 60));
+    directory->add("log-10", encode_log_header(100));
     directory->add("8.sst", {std::byte{1}});
     directory->add("MANIFEST.tmp", {std::byte{1}});
     directory->add("notes-1.txt", {});
@@ -552,7 +554,7 @@ TEST(Files, OpeningCanStopAnywhere) {
         for (bool keep_names : {false, true}) {
             SCOPED_TRACE(testing::Message() << steps << " steps, names " << keep_names);
             auto directory = with_leftovers();
-            directory->steps_left = steps;
+            directory->fail_after(steps);
             finished = open_simulated(directory).has_value();
             directory->lose_power(0, keep_names);
             auto store = open_simulated(directory);
@@ -570,6 +572,204 @@ TEST(Files, ReadErrorsAreReported) {
     EXPECT_FALSE(store->list(""));
     EXPECT_EQ(store->get("b").value(), "5") << "found in a newer file";
 }
+
+// Waits for the background thread to leave exactly these files.
+void wait_for_files(SimulatedDirectory& directory, const std::vector<std::string>& expected) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (directory.list().value() != expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(directory.list().value(), expected);
+}
+
+TEST(Switch, MovesChangesToASortedFile) {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    auto store = open_simulated(directory, 1).value();  // every change fills the log
+    ASSERT_TRUE(store->put("a", "1"));
+    wait_for_files(*directory, {"1.sst", "MANIFEST", "log-2"});
+    ASSERT_TRUE(store->remove("a"));
+    wait_for_files(*directory, {"1.sst", "2.sst", "MANIFEST", "log-3"});
+    ASSERT_TRUE(store->put("b", "2"));
+    wait_for_files(*directory, {"1.sst", "2.sst", "3.sst", "MANIFEST", "log-4"});
+    EXPECT_EQ(contents(*store), (Model{{"b", "2"}}));
+
+    store.reset();
+    directory->lose_power(0, false);
+    EXPECT_EQ(contents(*open_simulated(directory).value()), (Model{{"b", "2"}}));
+}
+
+TEST(Switch, ALogAlreadyFullAtStartIsSwitched) {
+    auto directory = several_files();
+    auto store = open_simulated(directory, 10).value();
+    wait_for_files(*directory, {"3.sst", "5.sst", "6.sst", "MANIFEST", "log-10"});
+    EXPECT_EQ(contents(*store), kSeveralFiles);
+}
+
+// Holds the background thread just before it creates one file.
+class Gate {
+public:
+    Gate(SimulatedDirectory& directory, std::string file) {
+        directory.before_create = [this, file](const std::string& name) {
+            if (name != file || open_) return;
+            reached_.release();
+            opened_.acquire();
+        };
+    }
+    void wait_until_reached() { reached_.acquire(); }
+    // From now on, nothing is held.
+    void open() {
+        open_ = true;
+        opened_.release();
+    }
+
+private:
+    std::atomic<bool> open_ = false;
+    std::binary_semaphore reached_{0};
+    std::binary_semaphore opened_{0};
+};
+
+// The case that needs the new log in the manifest: a change is acknowledged in it while the
+// sorted file is still being written, and then the machine stops.
+TEST(Switch, ChangesContinueWhileTheSortedFileIsWritten) {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    Gate gate(*directory, "1.sst");
+    auto store = open_simulated(directory, 60).value();
+    ASSERT_TRUE(store->put("a", std::string(60, 'a')));
+    gate.wait_until_reached();
+    ASSERT_TRUE(store->put("y", "1"));
+    ASSERT_TRUE(store->remove("a"));
+    EXPECT_EQ(contents(*store), (Model{{"y", "1"}}));
+    EXPECT_EQ(store->get("a").value(), std::nullopt);
+
+    directory->fail_after(0);
+    gate.open();
+    store.reset();
+    directory->lose_power(0, false);
+    EXPECT_EQ(contents(*open_simulated(directory).value()), (Model{{"y", "1"}}));
+}
+
+// Neither an unfinished switch nor a full second memtable lets a change through.
+TEST(Switch, ChangesWaitWhenTheLogIsFull) {
+    for (std::string file : {"log-2", "MANIFEST.tmp", "1.sst"}) {
+        SCOPED_TRACE(file);
+        auto directory = std::make_shared<SimulatedDirectory>();
+        { auto created = open_simulated(directory).value(); }
+        Gate gate(*directory, file);
+        auto store = open_simulated(directory, 1).value();
+        ASSERT_TRUE(store->put("a", "1"));
+        gate.wait_until_reached();
+        if (file == "1.sst") {
+            ASSERT_TRUE(store->put("b", "2"));  // fills the new log
+        }
+        auto waiting = std::async(std::launch::async, [&] { return store->put("c", "3"); });
+        EXPECT_EQ(waiting.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+        EXPECT_EQ(store->get("a").value(), "1") << "reads must not wait";
+        gate.open();
+        EXPECT_TRUE(waiting.get());
+        EXPECT_EQ(store->get("c").value(), "3");
+    }
+}
+
+TEST(Switch, AFailedSwitchStopsChangesButNotReads) {
+    auto directory = std::make_shared<SimulatedDirectory>();
+    Gate gate(*directory, "1.sst");
+    auto store = open_simulated(directory, 1).value();
+    ASSERT_TRUE(store->put("a", "1"));
+    gate.wait_until_reached();
+    ASSERT_TRUE(store->put("b", "2"));
+    auto waiting = std::async(std::launch::async, [&] { return store->put("c", "3"); });
+    directory->fail_after(0);
+    gate.open();
+    auto refused = waiting.get();
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ErrorCode::read_only);
+    EXPECT_EQ(contents(*store), (Model{{"a", "1"}, {"b", "2"}}));
+}
+
+// Stops at every step of a run with many switches: by killing the process, or by losing power
+// with several choices of what unflushed data survives.
+TEST(Switch, CanStopAnywhere) {
+    struct Stop {
+        bool lose_power;
+        std::size_t kept;
+        bool keep_names;
+    };
+    int longest = 0;
+    for (Stop stop : {Stop{false, 0, false}, Stop{true, 0, false}, Stop{true, 0, true},
+                      Stop{true, 9, false}, Stop{true, 9, true}, Stop{true, 9999, true}}) {
+        bool finished = false;
+        for (int steps = 0; !finished; ++steps) {
+            SCOPED_TRACE(testing::Message() << steps << " steps, power " << stop.lose_power << ", "
+                                            << stop.kept << " bytes, names " << stop.keep_names);
+            longest = std::max(longest, steps);
+            auto directory = std::make_shared<SimulatedDirectory>();
+            auto store = open_simulated(directory, 80).value();
+            directory->fail_after(steps);
+            Model model;
+            Model with_failed;
+            finished = true;
+            for (int i = 0; i < 24 && finished; ++i) {
+                Change change{"k" + std::to_string(i * 7 % 10), std::nullopt};
+                if (i % 4 != 3) change.value = std::string(10, char('a' + i));
+                with_failed = model;
+                apply(with_failed, change);
+                finished = commit(*store, change).has_value();
+                if (finished) model = with_failed;
+                ASSERT_EQ(contents(*store), model);
+            }
+            store.reset();
+            if (stop.lose_power) {
+                directory->lose_power(stop.kept, stop.keep_names);
+            } else {
+                directory->stop_failing();
+            }
+
+            for (int restart = 0; restart < 2; ++restart) {
+                auto reopened = open_simulated(directory, 80);
+                ASSERT_TRUE(reopened) << reopened.error().message;
+                auto now = contents(**reopened);
+                // The change in progress may have survived, but only as a whole.
+                if (!finished && now == with_failed) model = with_failed;
+                ASSERT_EQ(now, model);
+                ASSERT_TRUE((*reopened)->put("after", std::to_string(restart)));
+                model["after"] = with_failed["after"] = std::to_string(restart);
+                reopened->reset();
+                directory->lose_power(0, false);
+            }
+        }
+    }
+    EXPECT_GT(longest, 100);
+}
+
+// Several threads change, read and list while the log is switched many times.
+void check_threads(std::shared_ptr<Directory> directory) {
+    auto store = MetadataStore::open(directory, 3000).value();
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&store, t] {
+                std::string prefix = std::to_string(t) + "/";
+                Model model;
+                std::mt19937 random(unsigned(t) + 1);
+                for (int i = 0; i < 250; ++i) {
+                    Change change{prefix + std::to_string(random() % 30), std::nullopt};
+                    if (random() % 4 != 0) change.value = std::to_string(i);
+                    ASSERT_TRUE(commit(*store, change));
+                    apply(model, change);
+                    ASSERT_EQ(store->get(change.name).value(), change.value);
+                    auto listed = store->list(prefix).value();
+                    ASSERT_EQ(Model(listed.begin(), listed.end()), model);
+                }
+            });
+        }
+    }
+    auto before = contents(*store);
+    store.reset();
+    EXPECT_TRUE(directory->open("3.sst")) << "the log should have been switched several times";
+    EXPECT_EQ(contents(*MetadataStore::open(directory).value()), before);
+}
+
+TEST(Threads, SwitchingWithASimulatedDisk) { check_threads(std::make_shared<SimulatedDirectory>()); }
 
 TEST(Threads, ConcurrentChangesAllSurvive) {
     auto directory = std::make_shared<SimulatedDirectory>();
@@ -615,6 +815,8 @@ TEST_F(LinuxFileTest, RecoversAndRemovesAnUnfinishedRecord) {
     EXPECT_EQ(std::filesystem::file_size(path_), size);
 }
 
+TEST_F(LinuxFileTest, SwitchingWithThreads) { check_threads(open_directory(directory_).value()); }
+
 // Kills a process while it writes, then checks that everything it acknowledged is there.
 TEST_F(LinuxFileTest, AcknowledgedChangesSurviveKill) {
     std::mt19937 random(1);
@@ -626,7 +828,7 @@ TEST_F(LinuxFileTest, AcknowledgedChangesSurviveKill) {
         ASSERT_GE(child, 0);
         if (child == 0) {
             ::close(pipe_ends[0]);
-            auto store = MetadataStore::open(open_directory(directory_).value()).value();
+            auto store = MetadataStore::open(open_directory(directory_).value(), 1000).value();
             for (int i = acknowledged;; ++i) {
                 if (!store->put(std::to_string(i), "value")) ::_exit(1);
                 if (::write(pipe_ends[1], &i, sizeof i) != sizeof i) ::_exit(1);
@@ -643,7 +845,7 @@ TEST_F(LinuxFileTest, AcknowledgedChangesSurviveKill) {
         ::close(pipe_ends[0]);
         acknowledged = last + 1;
 
-        auto store = MetadataStore::open(open_directory(directory_).value());
+        auto store = MetadataStore::open(open_directory(directory_).value(), 1000);
         ASSERT_TRUE(store);
         for (int i = 0; i < acknowledged; ++i) {
             ASSERT_EQ((*store)->get(std::to_string(i)), "value") << i;

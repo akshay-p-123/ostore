@@ -12,13 +12,13 @@
 namespace ostore {
 namespace {
 
-const Manifest kOld{7, {3, 5}};
-const Manifest kNew{9, {3, 5, 8}};
+const Manifest kOld{7, 8, {3, 5}};
+const Manifest kNew{9, 9, {3, 5, 8}};
 
 TEST(Manifest, ReadsBackAsWritten) {
     SimulatedDirectory directory;
     EXPECT_EQ(read_manifest(directory).value(), std::nullopt);
-    for (const Manifest& manifest : {Manifest{1, {}}, kOld, Manifest{std::uint64_t{1} << 40, {2}}}) {
+    for (const Manifest& manifest : {Manifest{1, 1, {}}, kOld, Manifest{5, std::uint64_t{1} << 40, {2}}}) {
         ASSERT_TRUE(write_manifest(directory, manifest));
         EXPECT_EQ(read_manifest(directory).value(), manifest);
     }
@@ -36,7 +36,7 @@ void check_power_loss(std::optional<Manifest> old) {
                 if (old) {
                     ASSERT_TRUE(write_manifest(directory, *old));
                 }
-                directory.steps_left = steps;
+                directory.fail_after(steps);
                 finished = write_manifest(directory, kNew).has_value();
                 directory.lose_power(kept, keep_names);
 
@@ -49,9 +49,9 @@ void check_power_loss(std::optional<Manifest> old) {
                 }
 
                 // Leftovers must not get in the way of the next one.
-                ASSERT_TRUE(write_manifest(directory, Manifest{20, {}}));
+                ASSERT_TRUE(write_manifest(directory, Manifest{20, 20, {}}));
                 directory.lose_power(0, false);
-                ASSERT_EQ(read_manifest(directory).value(), (Manifest{20, {}}));
+                ASSERT_EQ(read_manifest(directory).value(), (Manifest{20, 20, {}}));
             }
         }
     }

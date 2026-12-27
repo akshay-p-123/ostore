@@ -11,10 +11,11 @@ namespace ostore {
 
 // Says which files make up the store. Files it does not cover are leftovers from a crash.
 //
-// On disk: magic "OSTMAN01", first log u64, number of sorted files u64, their numbers u64
+// On disk: magic "OSTMAN01", first log u64, last log u64, number of sorted files u64, their numbers u64
 // each, and a CRC-32C of everything before it.
 struct Manifest {
-    std::uint64_t first_log = 0;              // replay this log and every newer one
+    std::uint64_t first_log = 0;              // replay the logs from this one
+    std::uint64_t last_log = 0;               // up to and including this one
     std::vector<std::uint64_t> sorted_files;  // oldest first
 
     bool operator==(const Manifest&) const = default;

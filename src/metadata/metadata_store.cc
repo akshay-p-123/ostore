@@ -6,8 +6,6 @@
 #include <ranges>
 #include <set>
 
-#include "metadata/manifest.h"
-
 namespace ostore {
 namespace {
 
@@ -49,18 +47,37 @@ Result<StoreFiles> find_files(Directory& directory) {
     return files;
 }
 
-// Writes the header of an empty log and flushes it. Returns the log's id.
-Result<std::uint32_t> start_log(File& log) {
+Result<void> remove_leftovers(Directory& directory, const StoreFiles& files,
+                              const Manifest& manifest) {
+    for (std::uint64_t number : files.logs) {
+        if (number >= manifest.first_log && number <= manifest.last_log) continue;
+        if (auto done = directory.remove(log_name(number)); !done) return done;
+    }
+    for (std::uint64_t number : files.sorted_files) {
+        if (std::ranges::contains(manifest.sorted_files, number)) continue;
+        if (auto done = directory.remove(sorted_file_name(number)); !done) return done;
+    }
+    return {};
+}
+
+}  // namespace
+
+// On success the log's name and header are permanent, so the manifest may name it.
+Result<MetadataStore::Log> MetadataStore::create_log(Directory& directory, std::uint64_t number) {
+    auto file = directory.create(log_name(number));
+    if (!file) return std::unexpected(file.error());
     std::uint32_t id = std::random_device{}();
-    if (auto done = log.append(encode_log_header(id)); !done) return std::unexpected(done.error());
-    if (auto done = log.flush(); !done) return std::unexpected(done.error());
-    return id;
+    if (auto done = (*file)->append(encode_log_header(id)); !done) {
+        return std::unexpected(done.error());
+    }
+    if (auto done = (*file)->flush(); !done) return std::unexpected(done.error());
+    return Log{std::move(*file), id};
 }
 
 // Creates a store where there is no manifest. No change is accepted before the manifest
 // exists, so a crash during creation leaves at most log-1 without any records. Anything more
 // means that the manifest was lost.
-Result<Manifest> create_store(Directory& directory) {
+Result<Manifest> MetadataStore::create_store(Directory& directory) {
     auto files = find_files(directory);
     if (!files) return std::unexpected(files.error());
     bool interrupted = files->logs == std::set<std::uint64_t>{1};
@@ -76,30 +93,14 @@ Result<Manifest> create_store(Directory& directory) {
         if (auto done = directory.remove(log_name(1)); !done) return std::unexpected(done.error());
     }
 
-    auto log = directory.create(log_name(1));
-    if (!log) return std::unexpected(log.error());
-    if (auto id = start_log(**log); !id) return std::unexpected(id.error());
-    Manifest manifest{1, {}};
+    if (auto log = create_log(directory, 1); !log) return std::unexpected(log.error());
+    Manifest manifest{1, 1, {}};
     if (auto done = write_manifest(directory, manifest); !done) return std::unexpected(done.error());
     return manifest;
 }
 
-Result<void> remove_leftovers(Directory& directory, const StoreFiles& files,
-                              const Manifest& manifest) {
-    for (std::uint64_t number : files.logs) {
-        if (number >= manifest.first_log) continue;
-        if (auto done = directory.remove(log_name(number)); !done) return done;
-    }
-    for (std::uint64_t number : files.sorted_files) {
-        if (std::ranges::contains(manifest.sorted_files, number)) continue;
-        if (auto done = directory.remove(sorted_file_name(number)); !done) return done;
-    }
-    return {};
-}
-
-}  // namespace
-
-Result<std::unique_ptr<MetadataStore>> MetadataStore::open(std::shared_ptr<Directory> directory) {
+Result<std::unique_ptr<MetadataStore>> MetadataStore::open(std::shared_ptr<Directory> directory,
+                                                           std::size_t log_limit) {
     // An earlier run may have stopped between renaming the manifest and flushing the directory.
     // Make what we are about to read permanent before relying on it.
     if (auto done = directory->flush(); !done) return std::unexpected(done.error());
@@ -114,8 +115,8 @@ Result<std::unique_ptr<MetadataStore>> MetadataStore::open(std::shared_ptr<Direc
     const Manifest& manifest = **found;
     auto files = find_files(*directory);
     if (!files) return std::unexpected(files.error());
+    std::unique_ptr<MetadataStore> store(new MetadataStore(directory, log_limit, manifest));
 
-    std::vector<SortedFile> sorted_files;
     for (std::uint64_t number : manifest.sorted_files) {
         std::string name = sorted_file_name(number);
         if (!files->sorted_files.contains(number)) return corrupt(name + " is missing");
@@ -123,62 +124,60 @@ Result<std::unique_ptr<MetadataStore>> MetadataStore::open(std::shared_ptr<Direc
         if (!file) return std::unexpected(file.error());
         auto sorted_file = SortedFile::open(std::move(*file));
         if (!sorted_file) return error_in(name, sorted_file.error());
-        sorted_files.push_back(std::move(*sorted_file));
+        store->sorted_files_.push_back(std::make_shared<SortedFile>(std::move(*sorted_file)));
+    }
+
+    // A log is named in the manifest before its first record is written, so a newer one that is
+    // not named can only be left over from a crash if it has no records.
+    for (std::uint64_t number : files->logs) {
+        if (number <= manifest.last_log) continue;
+        auto file = directory->open(log_name(number));
+        if (!file) return std::unexpected(file.error());
+        auto size = (*file)->size();
+        if (!size) return std::unexpected(size.error());
+        if (*size > kLogHeaderSize) {
+            return corrupt(log_name(number) + " has data, but the manifest does not name it");
+        }
     }
 
     // Replay the logs, oldest first. Nothing is changed until all of them have been checked.
-    std::uint64_t newest = files->logs.empty() ? 0 : *files->logs.rbegin();
-    newest = std::max(newest, manifest.first_log);
-    Entries entries;
-    std::unique_ptr<File> log;
-    std::optional<std::uint32_t> log_id;
-    for (std::uint64_t number = manifest.first_log; number <= newest; ++number) {
+    for (std::uint64_t number = manifest.first_log; number <= manifest.last_log; ++number) {
         std::string name = log_name(number);
         if (!files->logs.contains(number)) return corrupt(name + " is missing");
         auto file = directory->open(name);
         if (!file) return std::unexpected(file.error());
-        log = std::move(*file);
-        auto bytes = log->read_all();
+        auto bytes = (*file)->read_all();
         if (!bytes) return std::unexpected(bytes.error());
         auto recovered = recover(*bytes);
         if (!recovered) return error_in(name, recovered.error());
+        if (!recovered->log_id) return corrupt(name + ": damaged log header");
 
-        // A log's header is flushed before the manifest names it as the first log, and a log is
-        // complete before the next one is created.
-        bool unfinished = recovered->valid_size < bytes->size();
-        if (!recovered->log_id && number == manifest.first_log) {
-            return corrupt(name + ": damaged log header");
-        }
-        if (number != newest && (unfinished || !recovered->log_id)) {
-            return corrupt(name + ": damaged end, but a newer log follows");
-        }
-        if (unfinished) {
+        if (recovered->valid_size < bytes->size()) {
+            // A log is complete before the manifest names the next one, so a crash can only
+            // leave an unfinished record in the last log.
+            if (number != manifest.last_log) {
+                return corrupt(name + ": damaged end, but a newer log follows");
+            }
             // New records must follow the last valid one, or the next restart would see damage.
-            if (auto done = log->truncate(recovered->valid_size); !done) {
+            if (auto done = (*file)->truncate(recovered->valid_size); !done) {
                 return std::unexpected(done.error());
             }
         }
-        log_id = recovered->log_id;
         for (Change& change : recovered->changes) {
-            entries.insert_or_assign(std::move(change.name), std::move(change.value));
+            store->entries_.insert_or_assign(std::move(change.name), std::move(change.value));
         }
+        store->log_bytes_ += recovered->valid_size - kLogHeaderSize;
+        store->log_ = Log{std::move(*file), *recovered->log_id};
     }
 
-    if (!log_id) {
-        auto id = start_log(*log);
-        if (!id) return std::unexpected(id.error());
-        log_id = *id;
-    } else if (auto done = log->flush(); !done) {
-        // The last record may have been written but not flushed before the crash. Flush it now,
-        // because from here on readers can see it.
-        return std::unexpected(done.error());
-    }
+    // The last record may have been written but not flushed before the crash. Flush it now,
+    // because from here on readers can see it.
+    if (auto done = store->log_.file->flush(); !done) return std::unexpected(done.error());
     if (auto done = remove_leftovers(*directory, *files, manifest); !done) {
         return std::unexpected(done.error());
     }
-    return std::unique_ptr<MetadataStore>(
-        new MetadataStore(std::move(directory), std::move(sorted_files), std::move(log), *log_id,
-                          std::move(entries)));
+    store->worker_ = std::jthread([&store = *store](std::stop_token stop) { store.run(stop); });
+    return store;
 }
 
 Result<void> MetadataStore::put(std::string name, std::string value) {
@@ -190,33 +189,105 @@ Result<void> MetadataStore::remove(std::string name) {
 }
 
 Result<void> MetadataStore::commit(Change change) {
-    auto record = encode(change, log_id_);
-    if (!record) return std::unexpected(record.error());
-
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
+    // Once the log is full, nothing may be added to it: the background thread is about to name
+    // the next log in the manifest, and from then on this one must stay complete.
+    changed_.wait(lock, [&] { return failed_ || log_bytes_ < log_limit_; });
     if (failed_) {
-        return std::unexpected(Error{ErrorCode::read_only, "an earlier write or flush failed"});
+        return std::unexpected(
+            Error{ErrorCode::read_only, "an earlier write or flush failed: " + failed_->message});
     }
-    auto done = log_->append(*record);
-    if (done) done = log_->flush();
+    auto record = encode(change, log_.id);
+    if (!record) return std::unexpected(record.error());
+    auto done = log_.file->append(*record);
+    if (done) done = log_.file->flush();
     if (!done) {
-        failed_ = true;
+        failed_ = done.error();
+        changed_.notify_all();
         return done;
     }
     // Only now is the change safe, so only now may readers see it.
     entries_.insert_or_assign(std::move(change.name), std::move(change.value));
+    log_bytes_ += record->size();
+    if (log_bytes_ >= log_limit_) changed_.notify_all();
+    return {};
+}
+
+void MetadataStore::run(std::stop_token stop) {
+    std::unique_lock lock(mutex_);
+    while (true) {
+        // After a failed write the log may end in part of a record, so never switch then.
+        changed_.wait(lock, stop, [&] { return !failed_ && log_bytes_ >= log_limit_; });
+        if (stop.stop_requested()) return;
+        lock.unlock();
+        auto done = switch_log();
+        lock.lock();
+        if (!done) {
+            // The manifest on disk may be the old or the new one. A restart will tell.
+            if (!failed_) failed_ = done.error();
+            changed_.notify_all();
+        }
+    }
+}
+
+// Until the new log is in use, commit() waits. After that, changes continue.
+Result<void> MetadataStore::switch_log() {
+    const std::uint64_t old_first_log = manifest_.first_log;
+    const std::uint64_t next_log = manifest_.last_log + 1;
+    auto log = create_log(*directory_, next_log);
+    if (!log) return std::unexpected(log.error());
+    manifest_.last_log = next_log;
+    if (auto done = write_manifest(*directory_, manifest_); !done) return done;
+
+    std::shared_ptr<const Entries> frozen;
+    {
+        std::lock_guard lock(mutex_);
+        frozen = std::make_shared<const Entries>(std::exchange(entries_, {}));
+        frozen_ = frozen;
+        log_ = std::move(*log);
+        log_bytes_ = 0;
+    }
+    changed_.notify_all();
+
+    std::uint64_t number = 1;
+    if (!manifest_.sorted_files.empty()) number = std::ranges::max(manifest_.sorted_files) + 1;
+    auto file = directory_->create(sorted_file_name(number));
+    if (!file) return std::unexpected(file.error());
+    if (auto done = write_sorted_file(**file, *frozen); !done) return done;
+    auto sorted_file = SortedFile::open(std::move(*file));
+    if (!sorted_file) return error_in(sorted_file_name(number), sorted_file.error());
+
+    // The commit point: from here on the sorted file replaces the old logs.
+    manifest_.first_log = next_log;
+    manifest_.sorted_files.push_back(number);
+    if (auto done = write_manifest(*directory_, manifest_); !done) return done;
+
+    {
+        // Together, so that readers always find these entries in exactly one place.
+        std::lock_guard lock(mutex_);
+        sorted_files_.push_back(std::make_shared<SortedFile>(std::move(*sorted_file)));
+        frozen_.reset();
+    }
+    for (std::uint64_t old = old_first_log; old < next_log; ++old) {
+        // If this fails, the next start deletes the log.
+        (void)directory_->remove(log_name(old));
+    }
     return {};
 }
 
 Result<std::optional<std::string>> MetadataStore::get(std::string_view name) const {
-    {
-        std::lock_guard lock(mutex_);
-        auto entry = entries_.find(name);
-        if (entry != entries_.end()) return entry->second;
+    std::unique_lock lock(mutex_);
+    if (auto entry = entries_.find(name); entry != entries_.end()) return entry->second;
+    auto frozen = frozen_;
+    auto sorted_files = sorted_files_;
+    lock.unlock();
+
+    // Newest first. Stop at the first place that mentions the name, even as deleted.
+    if (frozen) {
+        if (auto entry = frozen->find(name); entry != frozen->end()) return entry->second;
     }
-    // Newest first. Stop at the first file that mentions the name, even as deleted.
-    for (const SortedFile& file : std::views::reverse(sorted_files_)) {
-        auto change = file.get(name);
+    for (const auto& file : std::views::reverse(sorted_files)) {
+        auto change = file->get(name);
         if (!change) return std::unexpected(change.error());
         if (*change) return std::move((*change)->value);
     }
@@ -225,22 +296,31 @@ Result<std::optional<std::string>> MetadataStore::get(std::string_view name) con
 
 Result<std::vector<std::pair<std::string, std::string>>> MetadataStore::list(
     std::string_view prefix) const {
+    auto add_matching = [&](const Entries& from, Entries& to) {
+        for (auto entry = from.lower_bound(prefix);
+             entry != from.end() && entry->first.starts_with(prefix); ++entry) {
+            to.insert_or_assign(entry->first, entry->second);
+        }
+    };
+    Entries newest;
+    std::unique_lock lock(mutex_);
+    add_matching(entries_, newest);
+    auto frozen = frozen_;
+    auto sorted_files = sorted_files_;
+    lock.unlock();
+
     // Oldest first, so that newer entries replace older ones.
     Entries merged;
-    for (const SortedFile& file : sorted_files_) {
-        auto changes = file.list(prefix);
+    for (const auto& file : sorted_files) {
+        auto changes = file->list(prefix);
         if (!changes) return std::unexpected(changes.error());
         for (Change& change : *changes) {
             merged.insert_or_assign(std::move(change.name), std::move(change.value));
         }
     }
-    {
-        std::lock_guard lock(mutex_);
-        for (auto entry = entries_.lower_bound(prefix);
-             entry != entries_.end() && entry->first.starts_with(prefix); ++entry) {
-            merged.insert_or_assign(entry->first, entry->second);
-        }
-    }
+    if (frozen) add_matching(*frozen, merged);
+    add_matching(newest, merged);
+
     std::vector<std::pair<std::string, std::string>> found;
     for (auto& [name, value] : merged) {
         if (value) found.emplace_back(name, std::move(*value));
