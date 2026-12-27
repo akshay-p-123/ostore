@@ -35,3 +35,11 @@ add_executable(metadata_test
 target_compile_options(metadata_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(metadata_test PRIVATE metadata GTest::gtest_main Threads::Threads)
 gtest_discover_tests(metadata_test)
+
+# Benchmarks. They need RocksDB, which the store itself does not use.
+option(OSTORE_BENCH "Build the benchmarks" OFF)
+if(OSTORE_BENCH)
+  add_executable(metadata_bench bench/metadata_bench.cc)
+  target_compile_options(metadata_bench PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(metadata_bench PRIVATE metadata rocksdb Threads::Threads)
+endif()
