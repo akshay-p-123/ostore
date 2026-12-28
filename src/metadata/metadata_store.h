@@ -52,6 +52,11 @@ public:
     // before, even if the log is lost.
     [[nodiscard]] data::Result<std::uint64_t> next_file(std::uint64_t highest);
 
+    // A finished file takes no more changes, and none of its locations is only in the log. It
+    // need not be scanned again.
+    [[nodiscard]] data::Result<void> mark_finished(std::uint64_t file);
+    [[nodiscard]] data::Result<bool> is_finished(std::uint64_t file) const;
+
     // Replaces the entry of the name, which must not be empty. The bytes at its location must already be on permanent storage.
     // Does not compare change numbers: of two overlapping calls, the one saved last wins.
     //

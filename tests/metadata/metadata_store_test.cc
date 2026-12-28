@@ -275,6 +275,15 @@ TEST_F(MetadataStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
 }
 
 // RocksDB also starts a new log once it holds 64 MiB of changes. Long names get there quickly.
+TEST_F(MetadataStoreTest, RemembersFinishedFiles) {
+    ASSERT_TRUE(store->mark_finished(2));
+    ASSERT_TRUE(store->mark_finished(0x0102030405060708));
+    lose_power();
+    EXPECT_FALSE(store->is_finished(1).value());
+    EXPECT_TRUE(store->is_finished(2).value());
+    EXPECT_TRUE(store->is_finished(0x0102030405060708).value());
+}
+
 TEST_F(MetadataStoreTest, ChangesInSeveralLogsSurvivePowerLoss) {
     const auto newest = [&] {
         std::string name;

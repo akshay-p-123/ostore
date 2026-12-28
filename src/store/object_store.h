@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "data/data_file.h"
@@ -49,6 +49,7 @@ public:
         std::function<data::Result<std::unique_ptr<data::File>>(const std::string& directory,
                                                                 const std::string& name)>
             create_file = data::create_file;
+        std::uint64_t file_size_limit = data::DataFile::kSizeLimit;
     };
 
     // Opens the store in this directory, or makes a new one if the directory is empty. Restores
@@ -73,22 +74,45 @@ public:
     [[nodiscard]] const std::vector<Problem>& problems() const { return problems_; }
 
 private:
-    ObjectStore() = default;
+    // The members after `records` are protected by `mutex_`.
+    struct DataFile {
+        std::uint64_t number;
+        std::unique_ptr<data::RecordFile> records;
+        std::uint64_t last_change;
+        int changing = 0;     // changes in progress
+        bool failed = false;  // a change may be in the file without being saved in RocksDB
+    };
+
+    ObjectStore(std::string directory, System system);
     [[nodiscard]] data::Result<void> change(std::string_view name, bool removed,
                                             std::span<const std::byte> bytes);
+    [[nodiscard]] data::Result<void> append_and_save(const data::Change& change,
+                                                     std::span<const std::byte> bytes,
+                                                     DataFile& file);
     // Saves the locations and deletions that RocksDB lost, and collects problems.
     [[nodiscard]] data::Result<void> restore(
         const std::map<std::uint64_t, data::ScanResult>& scans);
+    // Makes the file that takes new changes. Its number will be higher than `highest`.
+    [[nodiscard]] data::Result<DataFile> create_file(std::uint64_t highest);
+    // Replaces the current file, which is full. Releases the lock while it works.
+    [[nodiscard]] data::Result<void> replace_current(std::unique_lock<std::mutex>& lock);
+    // Marks full files as finished, until the store closes.
+    void finish_files();
 
+    const std::string directory_;
+    const System system_;
     std::unique_ptr<metadata::MetadataStore> metadata_;
-    std::map<std::uint64_t, std::unique_ptr<data::RecordFile>> files_;  // fixed after opening
-    std::uint64_t current_ = 0;  // the file that takes new changes
-    std::atomic<std::uint64_t> last_change_ = 0;
     std::vector<Problem> problems_;
 
-    std::mutex mutex_;
-    std::condition_variable unlocked_;
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::map<std::uint64_t, DataFile> files_;    // none is ever removed
+    DataFile* current_ = nullptr;                // takes new changes
+    bool replacing_ = false;                     // a new current file is being made
+    std::vector<DataFile*> full_;                // not yet marked as finished
     std::set<std::string, std::less<>> locked_;  // names with a change in progress
+    bool closing_ = false;
+    std::thread finisher_;
 };
 
 }  // namespace ostore::store

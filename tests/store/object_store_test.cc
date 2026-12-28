@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -57,9 +59,11 @@ void flip(const fs::path& path, std::uint64_t offset) {
 // A real file that keeps a copy of what was flushed, as it would be after a power failure.
 class TrackedFile : public File {
 public:
-    TrackedFile(std::unique_ptr<File> file, fs::path path, fs::path flushed,
+    // `mutex` protects the copy.
+    TrackedFile(std::unique_ptr<File> file, fs::path path, fs::path flushed, std::mutex& mutex,
                 std::function<void()> on_step)
-        : file_(std::move(file)),
+        : mutex_(mutex),
+          file_(std::move(file)),
           path_(std::move(path)),
           flushed_(std::move(flushed)),
           on_step_(std::move(on_step)) {}
@@ -75,12 +79,16 @@ public:
     Result<std::uint64_t> size() override { return file_->size(); }
     Result<void> flush() override {
         auto result = file_->flush();
-        if (result) fs::copy_file(path_, flushed_, fs::copy_options::overwrite_existing);
+        if (result) {
+            std::lock_guard lock(mutex_);
+            fs::copy_file(path_, flushed_, fs::copy_options::overwrite_existing);
+        }
         on_step_();
         return result;
     }
 
 private:
+    std::mutex& mutex_;
     const std::unique_ptr<File> file_;
     const fs::path path_, flushed_;
     const std::function<void()> on_step_;
@@ -103,11 +111,21 @@ protected:
 
     void open() {
         store.reset();
-        auto opened = ObjectStore::open(directory);
+        auto opened = ObjectStore::open(directory, system);
         ASSERT_TRUE(opened) << opened.error().message;
         store = std::move(*opened);
     }
     void put(const std::string& name, const Bytes& bytes) { ASSERT_TRUE(store->put(name, bytes)); }
+
+    // Damages the first record of a file, before its object. The object can still be read, but a
+    // scan of the file reports a problem.
+    void damage_first_record(int file) const {
+        flip(directory / (std::to_string(file) + ".data"), kAlignment + 5);
+    }
+    bool has_problem_in(std::uint64_t file) const {
+        return std::ranges::any_of(store->problems(),
+                                   [&](const Problem& problem) { return problem.file == file; });
+    }
 
     // RocksDB's log that has changes in it.
     fs::path log() const {
@@ -139,6 +157,7 @@ protected:
     }
 
     fs::path root, directory;
+    ObjectStore::System system;
     std::unique_ptr<ObjectStore> store;
 };
 
@@ -397,8 +416,242 @@ TEST_F(ObjectStoreTest, RefusesToOpenWithoutItsMetadata) {
     EXPECT_FALSE(ObjectStore::open(directory));
 }
 
+// A file takes changes until it reaches the limit, so it can end after it.
+constexpr std::uint64_t kOneChange = 2 * kAlignment;   // the file's start, and one small change
+constexpr std::uint64_t kTwoChanges = 3 * kAlignment;
+
+TEST_F(ObjectStoreTest, ChangesContinueInANewFileWhenOneIsFull) {
+    system.file_size_limit = kOneChange;
+    ASSERT_NO_FATAL_FAILURE(open());  // starts 2.data
+    put("x", filled(10, 1));
+    put("y", filled(20000, 2));
+    ASSERT_TRUE(store->remove("x"));
+    put("z", filled(10, 3));
+    EXPECT_TRUE(fs::exists(directory / "5.data"));
+    for (int restart = 0; restart < 2; ++restart) {
+        EXPECT_EQ(store->get("x").value(), std::nullopt);
+        EXPECT_EQ(store->get("y").value(), filled(20000, 2));
+        EXPECT_EQ(store->get("z").value(), filled(10, 3));
+        ASSERT_NO_FATAL_FAILURE(open());
+    }
+}
+
+TEST_F(ObjectStoreTest, SeveralThreadsCanFindTheFileFull) {
+    constexpr int kThreads = 4;
+    constexpr int kNames = 10;  // per thread
+    system.file_size_limit = kOneChange;
+    ASSERT_NO_FATAL_FAILURE(open());
+    const auto name = [](int thread, int i) {
+        return std::to_string(thread) + "-" + std::to_string(i);
+    };
+    std::vector<std::future<int>> threads;
+    for (int thread = 0; thread < kThreads; ++thread) {
+        threads.push_back(std::async(std::launch::async, [&, thread] {
+            int saved = 0;
+            for (int i = 0; i < kNames; ++i) {
+                saved += store->put(name(thread, i), filled(10, thread * kNames + i)).has_value();
+            }
+            return saved;
+        }));
+    }
+    for (auto& thread : threads) EXPECT_EQ(thread.get(), kNames);
+    for (int restart = 0; restart < 2; ++restart) {
+        for (int thread = 0; thread < kThreads; ++thread) {
+            for (int i = 0; i < kNames; ++i) {
+                EXPECT_EQ(store->get(name(thread, i)).value(), filled(10, thread * kNames + i));
+            }
+        }
+        ASSERT_NO_FATAL_FAILURE(open());
+    }
+}
+
+TEST_F(ObjectStoreTest, FullFileIsNotScannedAgainEvenIfTheLogIsLost) {
+    system.file_size_limit = kOneChange;
+    fs::remove_all(directory);
+    fs::create_directory(directory);
+    ASSERT_NO_FATAL_FAILURE(open());
+    put("x", filled(10, 1));
+    put("y", filled(10, 2));
+    ASSERT_NO_FATAL_FAILURE(open());
+    put("z", filled(10, 3));
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(1));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_FALSE(has_problem_in(1)) << "1.data was scanned";
+    EXPECT_EQ(store->get("x").value(), filled(10, 1));
+    EXPECT_EQ(store->get("y").value(), filled(10, 2));
+    EXPECT_EQ(store->get("z").value(), filled(10, 3));
+}
+
+TEST_F(ObjectStoreTest, ObjectStaysDeletedIfOnlyTheFileWithItsPutIsScanned) {
+    put("damaged", filled(10, 1));
+    put("x", filled(10, 2));
+    store.reset();
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(1));  // so that 1.data is always scanned
+    system.file_size_limit = kOneChange;
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_TRUE(store->remove("x"));  // fills 2.data
+    put("y", filled(10, 3));
+    store.reset();
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(2));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_TRUE(has_problem_in(1));
+    EXPECT_FALSE(has_problem_in(2)) << "2.data was scanned";
+    EXPECT_EQ(store->get("x").value(), std::nullopt);
+}
+
+TEST_F(ObjectStoreTest, FileWithoutProblemsIsScannedOnlyOnTheNextStart) {
+    put("x", filled(10, 1));
+    // Loses the location, so that only a scan can find the object.
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), filled(10, 1));
+    put("y", filled(10, 2));
+    store.reset();
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(1));
+    for (int start = 0; start < 2; ++start) {
+        ASSERT_NO_FATAL_FAILURE(open());
+        EXPECT_TRUE(store->problems().empty()) << "1.data was scanned";
+        EXPECT_EQ(store->get("x").value(), filled(10, 1));
+        EXPECT_EQ(store->get("y").value(), filled(10, 2));
+    }
+}
+
+// The store keeps its own notes next to the object names in RocksDB, under these keys.
+TEST_F(ObjectStoreTest, ObjectsNamedLikeInternalKeysAreOrdinary) {
+    put("damaged", filled(10, 1));
+    put("f1", filled(10, 2));  // "1.data is finished"
+    put("l", filled(10, 3));   // the number of the last data file
+    store.reset();
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(1));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_TRUE(has_problem_in(1)) << "1.data was not scanned";
+    EXPECT_TRUE(fs::exists(directory / "2.data"));
+    EXPECT_EQ(store->get("f1").value(), filled(10, 2));
+    EXPECT_EQ(store->get("l").value(), filled(10, 3));
+    ASSERT_TRUE(store->remove("f1"));
+    ASSERT_TRUE(store->remove("l"));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_TRUE(fs::exists(directory / "3.data"));
+    EXPECT_EQ(store->get("f1").value(), std::nullopt);
+    EXPECT_EQ(store->get("l").value(), std::nullopt);
+}
+
+TEST_F(ObjectStoreTest, FileWithProblemsIsReportedOnEveryStart) {
+    put("suspect", filled(10, 1));
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(1));
+    ASSERT_NO_FATAL_FAILURE(open());
+    put("damaged", filled(777, 2));
+    store.reset();
+    // Inside the object, whose location is kept.
+    ASSERT_NO_FATAL_FAILURE(flip(directory / "2.data", kAlignment + 400));
+    for (int start = 0; start < 3; ++start) {
+        SCOPED_TRACE("start " + std::to_string(start));
+        ASSERT_NO_FATAL_FAILURE(open());
+        EXPECT_TRUE(has_problem_in(1));
+        EXPECT_TRUE(has_problem(Problem::Kind::damaged, "damaged"));
+        EXPECT_FALSE(store->get("damaged"));
+    }
+}
+
+// 1.data holds "a", and is full with "b", whose PUT waits after writing its record.
+class WaitingFileTest : public ObjectStoreTest {
+protected:
+    void SetUp() override {
+        system.env = env.get();
+        system.file_size_limit = kTwoChanges;
+        system.create_file = [this](const std::string& in,
+                                    const std::string& name) -> Result<std::unique_ptr<File>> {
+            auto file = ostore::data::create_file(in, name);
+            if (!file || name != "1.data") return file;
+            return std::make_unique<TrackedFile>(std::move(*file), fs::path(in) / name,
+                                                 root / "flushed", copying, [this] { wait(); });
+        };
+        ASSERT_NO_FATAL_FAILURE(ObjectStoreTest::SetUp());
+        put("a", filled(10, 1));
+        hold(true);
+        b = std::async(std::launch::async, [this] { return store->put("b", filled(10, 2)); });
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(lock, std::chrono::seconds(10), [&] { return waiting; }));
+    }
+    void TearDown() override {
+        hold(false);
+        if (b.valid()) b.wait();
+        ObjectStoreTest::TearDown();
+    }
+
+    void hold(bool value) {
+        std::lock_guard lock(mutex);
+        held = value;
+        changed.notify_all();
+    }
+    void wait() {
+        std::unique_lock lock(mutex);
+        waiting = held;
+        changed.notify_all();
+        changed.wait(lock, [&] { return !held; });
+    }
+    // Lets "b" continue while flushes of these files fail, then restarts without failures.
+    void restart_after_failure(const std::string& failing, bool b_is_saved) {
+        ASSERT_TRUE(store->put("c", filled(10, 3)));
+        faulty->fail_flushes(failing);
+        hold(false);
+        EXPECT_EQ(b.get().has_value(), b_is_saved);
+        store.reset();
+        faulty->fail_flushes("");
+        ASSERT_NO_FATAL_FAILURE(damage_first_record(1));
+        ASSERT_NO_FATAL_FAILURE(open());
+        EXPECT_TRUE(has_problem_in(1)) << "1.data was not scanned";
+        EXPECT_EQ(store->get("a").value(), filled(10, 1));
+        if (b_is_saved) {
+            EXPECT_EQ(store->get("b").value(), filled(10, 2));
+        }
+        EXPECT_EQ(store->get("c").value(), filled(10, 3));
+    }
+
+    const std::shared_ptr<FaultyFileSystem> faulty = std::make_shared<FaultyFileSystem>();
+    const std::unique_ptr<rocksdb::Env> env = rocksdb::NewCompositeEnv(faulty);
+    std::mutex copying, mutex;
+    std::condition_variable changed;
+    bool held = false, waiting = false;
+    std::future<Result<void>> b;
+};
+
+TEST_F(WaitingFileTest, ChangesInTheNewFileDoNotWaitForTheOldOne) {
+    auto others = std::async(std::launch::async, [this] {
+        return store->put("c", filled(10, 3)) && store->put("d", filled(10, 4)) &&
+               store->put("e", filled(10, 5));
+    });
+    const auto status = others.wait_for(std::chrono::seconds(10));
+    hold(false);
+    EXPECT_EQ(status, std::future_status::ready) << "waited for the change in 1.data";
+    EXPECT_TRUE(others.get());
+    EXPECT_TRUE(b.get());
+    store.reset();
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(1));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_FALSE(has_problem_in(1)) << "1.data was scanned";
+    int value = 1;
+    for (const std::string name : {"a", "b", "c", "d", "e"}) {
+        EXPECT_EQ(store->get(name).value(), filled(10, value++));
+    }
+}
+
+TEST_F(WaitingFileTest, FileIsScannedIfAChangeInItWasNotSaved) {
+    restart_after_failure(".log", false);
+}
+
+TEST_F(WaitingFileTest, FileIsScannedIfRocksDBDidNotFinishItsTable) {
+    restart_after_failure(".sst", true);
+}
+
+class PowerLossTest : public ObjectStoreTest, public testing::WithParamInterface<std::uint64_t> {};
+INSTANTIATE_TEST_SUITE_P(FileSizeLimits, PowerLossTest,
+                         testing::Values(ostore::data::DataFile::kSizeLimit, kOneChange));
+
 // Lose power after every step of two opens, with a PUT, a replacement and a DELETE in each.
-TEST_F(ObjectStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
+TEST_P(PowerLossTest, NothingAcknowledgedIsLostAtAnyStep) {
     const auto faulty = std::make_shared<FaultyFileSystem>();
     const auto env = rocksdb::NewCompositeEnv(faulty);
     const auto live = root / "live";
@@ -420,25 +673,30 @@ TEST_F(ObjectStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
         for (const auto names : {Names::flushed, Names::all}) {
             const Copy copy{root / ("after-" + std::to_string(copies.size())), acknowledged};
             fs::create_directory(copy.path);
+            // First, because another thread may add an object now, with its location last.
+            faulty->copy_after_power_loss(live / "metadata", copy.path / "metadata", names);
             for (const auto& entry : fs::directory_iterator(names == Names::all ? live : flushed)) {
                 if (entry.path().extension() == ".data") {
                     fs::copy_file(entry.path(), copy.path / entry.path().filename());
                 }
             }
-            faulty->copy_after_power_loss(live / "metadata", copy.path / "metadata", names);
             copies.push_back(copy);
         }
     };
     ObjectStore::System system;
     system.env = env.get();
+    system.file_size_limit = GetParam();
     system.create_file = [&](const std::string& in,
                              const std::string& name) -> Result<std::unique_ptr<File>> {
         auto file = ostore::data::create_file(in, name);
         if (!file) return file;
-        std::ofstream(flushed / name).flush();
+        {
+            std::lock_guard lock(mutex);
+            std::ofstream(flushed / name).flush();
+        }
         step();
         return std::make_unique<TrackedFile>(std::move(*file), fs::path(in) / name, flushed / name,
-                                             step);
+                                             mutex, step);
     };
 
     faulty->on_step = step;

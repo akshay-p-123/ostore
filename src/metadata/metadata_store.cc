@@ -52,7 +52,10 @@ std::optional<Entry> decode(std::string_view bytes) {
     return Entry{number(0), Location{number(1), {number(2), number(3)}}};
 }
 
-rocksdb::Slice slice(std::string_view text) { return {text.data(), text.size()}; }
+// The first byte of a key says what it is for, so that no object name can be taken for another.
+std::string object_key(std::string_view name) { return std::string("o").append(name); }
+std::string finished_key(std::uint64_t file) { return "f" + std::to_string(file); }
+constexpr auto kLastFileKey = "l";  // the entry has the number of the last file as its change
 
 // RocksDB's default does not wait for permanent storage.
 rocksdb::WriteOptions durable() {
@@ -69,9 +72,6 @@ std::unexpected<Error> to_error(const rocksdb::Status& status) {
 std::unexpected<Error> unknown_format() {
     return std::unexpected(Error{ErrorCode::corrupt, "metadata: unknown entry format"});
 }
-
-// Holds the number of the last data file, in place of a change number. No object has this name.
-const rocksdb::Slice kLastFile;
 
 }  // namespace
 
@@ -100,7 +100,7 @@ MetadataStore::~MetadataStore() = default;
 Result<std::uint64_t> MetadataStore::next_file(std::uint64_t highest) {
     if (auto accepting = check_accepting(); !accepting) return std::unexpected(accepting.error());
     std::string bytes;
-    const auto status = db_->Get(rocksdb::ReadOptions(), kLastFile, &bytes);
+    const auto status = db_->Get(rocksdb::ReadOptions(), kLastFileKey, &bytes);
     if (!status.ok() && !status.IsNotFound()) return to_error(status);
     if (status.ok()) {
         const auto last = decode(bytes);
@@ -108,22 +108,35 @@ Result<std::uint64_t> MetadataStore::next_file(std::uint64_t highest) {
         highest = std::max(highest, last->change);
     }
     const auto next = highest + 1;
-    if (auto saved = finish(db_->Put(durable(), kLastFile, encode({next, std::nullopt}))); !saved) {
+    if (auto saved = finish(db_->Put(durable(), kLastFileKey, encode({next, std::nullopt}))); !saved) {
         return std::unexpected(saved.error());
     }
     if (auto saved = save_outside_log(); !saved) return std::unexpected(saved.error());
     return next;
 }
 
+Result<void> MetadataStore::mark_finished(std::uint64_t file) {
+    if (auto accepting = check_accepting(); !accepting) return accepting;
+    return finish(db_->Put(durable(), finished_key(file), ""));
+}
+
+Result<bool> MetadataStore::is_finished(std::uint64_t file) const {
+    std::string bytes;
+    const auto status = db_->Get(rocksdb::ReadOptions(), finished_key(file), &bytes);
+    if (status.IsNotFound()) return false;
+    if (!status.ok()) return to_error(status);
+    return true;
+}
+
 Result<void> MetadataStore::save(std::string_view name, const Entry& entry) {
     if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
     if (auto accepting = check_accepting(); !accepting) return accepting;
-    return finish(db_->Put(durable(), slice(name), encode(entry)));
+    return finish(db_->Put(durable(), object_key(name), encode(entry)));
 }
 
 Result<std::optional<Entry>> MetadataStore::get(std::string_view name) const {
     std::string bytes;
-    const auto status = db_->Get(rocksdb::ReadOptions(), slice(name), &bytes);
+    const auto status = db_->Get(rocksdb::ReadOptions(), object_key(name), &bytes);
     if (status.IsNotFound()) return std::nullopt;
     if (!status.ok()) return to_error(status);
     const auto entry = decode(bytes);
