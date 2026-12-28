@@ -24,6 +24,14 @@ target_include_directories(data PUBLIC src)
 target_compile_options(data PRIVATE -Wall -Wextra -Wconversion -Werror)
 target_link_libraries(data PUBLIC Threads::Threads)
 
+# RocksDB is installed by tools/dev/Dockerfile.
+add_library(metadata
+  src/metadata/log_tracker.cc
+  src/metadata/metadata_store.cc)
+target_include_directories(metadata PUBLIC src)
+target_compile_options(metadata PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(metadata PUBLIC data PRIVATE rocksdb)
+
 # Our own LSM tree. The store does not use it: it is kept to compare with RocksDB.
 add_library(lsm
   bench/lsm/file.cc
@@ -40,6 +48,11 @@ add_executable(data_test tests/data/data_file_test.cc)
 target_compile_options(data_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(data_test PRIVATE data GTest::gtest_main)
 gtest_discover_tests(data_test)
+
+add_executable(metadata_test tests/metadata/metadata_store_test.cc)
+target_compile_options(metadata_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(metadata_test PRIVATE metadata rocksdb GTest::gtest_main)
+gtest_discover_tests(metadata_test)
 
 add_executable(lsm_test
   tests/lsm/manifest_test.cc
