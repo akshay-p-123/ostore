@@ -39,6 +39,9 @@ public:
         std::unique_ptr<File> file, std::uint64_t id,
         std::uint64_t size_limit = DataFile::kSizeLimit);
 
+    // Opens a file from before a restart. It takes no more appends. Fails if its start is damaged.
+    [[nodiscard]] static Result<std::unique_ptr<RecordFile>> open(std::unique_ptr<File> file);
+
     // Returns where the object's bytes are, once the whole record is on permanent storage.
     // After an error, the change may still be found by a scan.
     [[nodiscard]] Result<Range> append(const Change& change, std::span<const std::byte> bytes);

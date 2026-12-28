@@ -17,8 +17,7 @@
 // Which names a power failure leaves in a directory. Only a directory flush makes them certain,
 // but the disk may have saved any of them earlier.
 enum class Names {
-    flushed,                 // only those in the last directory flush
-    flushed_and_newest_log,  // also the latest rename of NEWEST_LOG
+    flushed,  // only those in the last directory flush
     all,
 };
 
@@ -56,10 +55,6 @@ public:
             for (const auto& entry : std::filesystem::directory_iterator(source)) {
                 copy_flushed(entry.path(), to);
             }
-        }
-        const auto newest = std::filesystem::path(from) / "NEWEST_LOG";
-        if (names == Names::flushed_and_newest_log && std::filesystem::exists(newest)) {
-            copy_flushed(newest, to);
         }
         link_names(to);
     }

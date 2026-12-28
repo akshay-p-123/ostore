@@ -3,10 +3,9 @@
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <utility>
-
-#include "metadata/log_tracker.h"
 
 namespace ostore::metadata {
 namespace {
@@ -67,18 +66,20 @@ std::unexpected<Error> to_error(const rocksdb::Status& status) {
     return std::unexpected(Error{code, "metadata: " + status.ToString()});
 }
 
+std::unexpected<Error> unknown_format() {
+    return std::unexpected(Error{ErrorCode::corrupt, "metadata: unknown entry format"});
+}
+
+// Holds the number of the last data file, in place of a change number. No object has this name.
+const rocksdb::Slice kLastFile;
+
 }  // namespace
 
 Result<std::unique_ptr<MetadataStore>> MetadataStore::open(const std::string& directory,
-                                                           rocksdb::Env* env) {
-    if (env == nullptr) env = rocksdb::Env::Default();
-    const auto tracker = std::make_shared<LogTracker>(env->GetFileSystem(), directory);
-    if (const auto status = tracker->check(); !status.ok()) return to_error(status);
-    auto tracked = rocksdb::NewCompositeEnv(tracker);
-
+                                                           bool create, rocksdb::Env* env) {
     rocksdb::Options options;
-    options.create_if_missing = true;
-    options.env = tracked.get();
+    options.create_if_missing = create;
+    if (env != nullptr) options.env = env;
     // The default opens with whatever came before the damage, which could drop saved changes.
     options.wal_recovery_mode = rocksdb::WALRecoveryMode::kTolerateCorruptedTailRecords;
     // Also refuse if an older log is missing or cut short. Only the newest may end early.
@@ -90,14 +91,32 @@ Result<std::unique_ptr<MetadataStore>> MetadataStore::open(const std::string& di
     const auto status = rocksdb::DB::Open(options, directory, &db);
     if (!status.ok()) return to_error(status);
     return std::unique_ptr<MetadataStore>(
-        new MetadataStore(std::move(tracked), std::unique_ptr<rocksdb::DB>(db)));
+        new MetadataStore(std::unique_ptr<rocksdb::DB>(db)));
 }
 
-MetadataStore::MetadataStore(std::unique_ptr<rocksdb::Env> env, std::unique_ptr<rocksdb::DB> db)
-    : env_(std::move(env)), db_(std::move(db)) {}
+MetadataStore::MetadataStore(std::unique_ptr<rocksdb::DB> db) : db_(std::move(db)) {}
 MetadataStore::~MetadataStore() = default;
 
+Result<std::uint64_t> MetadataStore::next_file(std::uint64_t highest) {
+    if (auto accepting = check_accepting(); !accepting) return std::unexpected(accepting.error());
+    std::string bytes;
+    const auto status = db_->Get(rocksdb::ReadOptions(), kLastFile, &bytes);
+    if (!status.ok() && !status.IsNotFound()) return to_error(status);
+    if (status.ok()) {
+        const auto last = decode(bytes);
+        if (!last) return unknown_format();
+        highest = std::max(highest, last->change);
+    }
+    const auto next = highest + 1;
+    if (auto saved = finish(db_->Put(durable(), kLastFile, encode({next, std::nullopt}))); !saved) {
+        return std::unexpected(saved.error());
+    }
+    if (auto saved = save_outside_log(); !saved) return std::unexpected(saved.error());
+    return next;
+}
+
 Result<void> MetadataStore::save(std::string_view name, const Entry& entry) {
+    if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
     if (auto accepting = check_accepting(); !accepting) return accepting;
     return finish(db_->Put(durable(), slice(name), encode(entry)));
 }
@@ -108,9 +127,7 @@ Result<std::optional<Entry>> MetadataStore::get(std::string_view name) const {
     if (status.IsNotFound()) return std::nullopt;
     if (!status.ok()) return to_error(status);
     const auto entry = decode(bytes);
-    if (!entry) {
-        return std::unexpected(Error{ErrorCode::corrupt, "metadata: unknown entry format"});
-    }
+    if (!entry) return unknown_format();
     return entry;
 }
 

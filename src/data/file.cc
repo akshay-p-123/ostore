@@ -91,4 +91,21 @@ Result<std::unique_ptr<File>> create_file(const std::string& directory, const st
     return std::make_unique<LinuxFile>(std::move(fd));
 }
 
+Result<std::unique_ptr<File>> open_file(const std::string& directory, const std::string& name) {
+    Descriptor fd(::open((directory + "/" + name).c_str(), O_RDONLY | O_CLOEXEC));
+    if (fd.get() < 0) return io_error("open " + name);
+    return std::make_unique<LinuxFile>(std::move(fd));
+}
+
+Result<void> create_directory(const std::string& parent, const std::string& name) {
+    Descriptor fd(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.get() < 0) return io_error("open directory " + parent);
+    if (::mkdirat(fd.get(), name.c_str(), 0755) != 0 && errno != EEXIST) {
+        return io_error("create directory " + name);
+    }
+    // Also if it was there: an earlier start may have stopped before this.
+    if (::fsync(fd.get()) != 0) return io_error("fsync directory " + parent);
+    return {};
+}
+
 }  // namespace ostore::data

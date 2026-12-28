@@ -38,4 +38,12 @@ public:
 [[nodiscard]] Result<std::unique_ptr<File>> create_file(const std::string& directory,
                                                         const std::string& name);
 
+// Opens an existing file for reading only.
+[[nodiscard]] Result<std::unique_ptr<File>> open_file(const std::string& directory,
+                                                      const std::string& name);
+
+// Makes a directory inside `parent` if it is not there. A power failure cannot remove it once
+// this returns.
+[[nodiscard]] Result<void> create_directory(const std::string& parent, const std::string& name);
+
 }  // namespace ostore::data

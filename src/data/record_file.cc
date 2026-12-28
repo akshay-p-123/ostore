@@ -168,6 +168,15 @@ Result<std::unique_ptr<RecordFile>> RecordFile::create(std::unique_ptr<File> fil
     return made;
 }
 
+Result<std::unique_ptr<RecordFile>> RecordFile::open(std::unique_ptr<File> file) {
+    const auto end = file->size();
+    if (!end) return std::unexpected(end.error());
+    const auto id = read_id(*file, *end);
+    if (!id) return std::unexpected(id.error());
+    // The size limit of 0 refuses every append. The file's end may hold an unfinished record.
+    return std::unique_ptr<RecordFile>(new RecordFile(std::move(file), *id, 0));
+}
+
 RecordFile::RecordFile(std::unique_ptr<File> file, std::uint64_t id, std::uint64_t size_limit)
     : file_(std::move(file), size_limit), id_(id) {}
 

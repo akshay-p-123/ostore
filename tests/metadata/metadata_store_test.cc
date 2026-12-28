@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -63,13 +64,23 @@ protected:
 
     void open(const std::string& path) {
         store.reset();
-        auto opened = MetadataStore::open(path, env.get());
+        auto opened = MetadataStore::open(path, true, env.get());
         ASSERT_TRUE(opened) << opened.error().message;
         store = std::move(*opened);
     }
     void lose_power() {
         const auto copy = root + "/after-" + std::to_string(++copies);
         system->copy_after_power_loss(directory, copy, Names::flushed);
+        open(copy);
+        directory = copy;
+    }
+    // Must not open the store before the logs are emptied: opening moves their changes to a table.
+    void lose_power_and_logs() {
+        const auto copy = root + "/after-" + std::to_string(++copies);
+        system->copy_after_power_loss(directory, copy, Names::flushed);
+        for (const auto& entry : std::filesystem::directory_iterator(copy)) {
+            if (entry.path().extension() == ".log") std::filesystem::resize_file(entry.path(), 0);
+        }
         open(copy);
         directory = copy;
     }
@@ -168,7 +179,7 @@ TEST_F(MetadataStoreTest, RefusesToOpenIfTheLogIsDamagedInTheMiddle) {
     file.close();
     ASSERT_TRUE(file);
 
-    const auto opened = MetadataStore::open(directory, env.get());
+    const auto opened = MetadataStore::open(directory, true, env.get());
     ASSERT_FALSE(opened);
     EXPECT_EQ(opened.error().code, ErrorCode::corrupt);
 }
@@ -199,34 +210,27 @@ TEST_F(MetadataStoreTest, OpensIfAnUnacknowledgedChangeWasCutOff) {
     }
 }
 
-// Each of these would otherwise open with changes missing, or as a new store.
-TEST_F(MetadataStoreTest, RefusesToOpenIfAFileIsMissing) {
+TEST_F(MetadataStoreTest, RefusesToMakeANewStoreInPlaceOfAnother) {
     ASSERT_TRUE(store->save("x", kA));
     store.reset();
-    for (const auto& name : {log().filename().string(), std::string("NEWEST_LOG"),
-                             std::string("CURRENT")}) {
-        const auto file = std::filesystem::path(directory) / name;
-        const auto aside = std::filesystem::path(root) / name;
-        std::filesystem::rename(file, aside);
-        const auto opened = MetadataStore::open(directory, env.get());
-        ASSERT_FALSE(opened) << name;
-        EXPECT_EQ(opened.error().code, ErrorCode::corrupt) << name;
-        std::filesystem::rename(aside, file);
-    }
-    EXPECT_FALSE(MetadataStore::open(root + "/missing", env.get()));
+    const auto current = std::filesystem::path(directory) / "CURRENT";
+    const auto aside = std::filesystem::path(root) / "CURRENT";
+    std::filesystem::rename(current, aside);
+    EXPECT_FALSE(MetadataStore::open(directory, false, env.get()));
+    std::filesystem::rename(aside, current);
+    EXPECT_FALSE(MetadataStore::open(root + "/missing", false, env.get()));
     // The refusals changed nothing.
     open(directory);
     EXPECT_EQ(store->get("x").value(), kA);
 }
 
-TEST_F(MetadataStoreTest, RefusesToOpenIfTheNewestLogNameIsDamaged) {
-    store.reset();
-    for (const auto* text : {"", "000004.log", "000004\n"}) {
-        std::ofstream(directory + "/NEWEST_LOG", std::ios::trunc) << text;
-        const auto opened = MetadataStore::open(directory, env.get());
-        ASSERT_FALSE(opened) << text;
-        EXPECT_EQ(opened.error().code, ErrorCode::corrupt) << text;
-    }
+TEST_F(MetadataStoreTest, FileNumbersAreNeverRepeated) {
+    EXPECT_EQ(store->next_file(0).value(), 1u);
+    EXPECT_EQ(store->next_file(0).value(), 2u);
+    EXPECT_EQ(store->next_file(6).value(), 7u);
+    lose_power_and_logs();
+    EXPECT_EQ(store->next_file(3).value(), 8u);
+    EXPECT_FALSE(store->save("", kA)) << "the empty name holds the file number";
 }
 
 // Every open starts a new log. Lose power after every step of three opens, with one change each.
@@ -243,7 +247,7 @@ TEST_F(MetadataStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
     std::filesystem::create_directory(directory);
     system->on_step = [&] {
         std::lock_guard lock(mutex);
-        for (const auto names : {Names::flushed, Names::flushed_and_newest_log, Names::all}) {
+        for (const auto names : {Names::flushed, Names::all}) {
             const int saved = acknowledged;
             const auto path = root + "/step-" + std::to_string(after.size());
             system->copy_after_power_loss(directory, path, names);
@@ -271,10 +275,14 @@ TEST_F(MetadataStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
 }
 
 // RocksDB also starts a new log once it holds 64 MiB of changes. Long names get there quickly.
-TEST_F(MetadataStoreTest, TracksLogsStartedWhileOpen) {
+TEST_F(MetadataStoreTest, ChangesInSeveralLogsSurvivePowerLoss) {
     const auto newest = [&] {
         std::string name;
-        std::getline(std::ifstream(directory + "/NEWEST_LOG") >> std::ws, name);
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            if (entry.path().extension() == ".log") {
+                name = std::max(name, entry.path().filename().string());
+            }
+        }
         return name;
     };
     const auto name = [](int i) { return std::string(4 << 20, 'n') + std::to_string(i); };
@@ -284,16 +292,6 @@ TEST_F(MetadataStoreTest, TracksLogsStartedWhileOpen) {
     ASSERT_NE(newest(), first);
     lose_power();
     for (int i = 0; i < saved; ++i) EXPECT_EQ(store->get(name(i)).value(), kA);
-
-    // If the name of the next log cannot be saved, changes are refused.
-    system->fail_flushes("NEWEST_LOG");
-    int more = saved;
-    while (more < saved + 40 && store->save(name(more), kA)) ++more;
-    ASSERT_LT(more, saved + 40);
-    system->fail_flushes("");
-    EXPECT_FALSE(store->save("x", kA));
-    lose_power();
-    for (int i = 0; i < more; ++i) EXPECT_EQ(store->get(name(i)).value(), kA);
 }
 
 TEST_F(MetadataStoreTest, ChangesSavedOutsideTheLogSurviveItsLoss) {
@@ -301,12 +299,7 @@ TEST_F(MetadataStoreTest, ChangesSavedOutsideTheLogSurviveItsLoss) {
     ASSERT_TRUE(store->save("y", kA));
     ASSERT_TRUE(store->save("y", kDeleted));
     ASSERT_TRUE(store->save_outside_log());
-    lose_power();
-    store.reset();
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.path().extension() == ".log") std::filesystem::resize_file(entry.path(), 0);
-    }
-    open(directory);
+    lose_power_and_logs();
     EXPECT_EQ(store->get("x").value(), kA);
     EXPECT_EQ(store->get("y").value(), kDeleted);
 }

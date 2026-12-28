@@ -39,17 +39,20 @@ struct Entry {
 // moment a PUT takes effect. Several threads may use it at the same time.
 class MetadataStore {
 public:
-    // Opens the store in this directory, or makes a new one if the directory is empty. The
-    // directory must exist, so that one that was deleted by mistake is not replaced by an empty
-    // store. Refuses if saved changes are damaged or a log is missing, except for an unfinished
-    // last change, which was never acknowledged. If the newest log was cut short, that looks the
-    // same as an unfinished change.
+    // Opens the store in this directory. If there is none, makes a new one if `create` is set and
+    // refuses otherwise. Refuses if saved changes are damaged or an older log is missing. The
+    // newest log may be missing or end early, which can lose acknowledged changes: the caller
+    // must restore them from the data files.
     // Tests pass an `env` that can fail. It must outlive the store.
     [[nodiscard]] static data::Result<std::unique_ptr<MetadataStore>> open(
-        const std::string& directory, rocksdb::Env* env = nullptr);
+        const std::string& directory, bool create, rocksdb::Env* env = nullptr);
     ~MetadataStore();
 
-    // Replaces the name's entry. The bytes at its location must already be on permanent storage.
+    // Returns a number for a new data file, higher than `highest` and than every number returned
+    // before, even if the log is lost.
+    [[nodiscard]] data::Result<std::uint64_t> next_file(std::uint64_t highest);
+
+    // Replaces the entry of the name, which must not be empty. The bytes at its location must already be on permanent storage.
     // Does not compare change numbers: of two overlapping calls, the one saved last wins.
     //
     // Returns once the change is on permanent storage. After an error the change may still
@@ -64,11 +67,10 @@ public:
     [[nodiscard]] data::Result<void> save_outside_log();
 
 private:
-    MetadataStore(std::unique_ptr<rocksdb::Env> env, std::unique_ptr<rocksdb::DB> db);
+    explicit MetadataStore(std::unique_ptr<rocksdb::DB> db);
     [[nodiscard]] data::Result<void> check_accepting() const;
     [[nodiscard]] data::Result<void> finish(const rocksdb::Status& status);
 
-    const std::unique_ptr<rocksdb::Env> env_;  // used by db_, so it must be destroyed after it
     const std::unique_ptr<rocksdb::DB> db_;
     std::atomic<bool> failed_ = false;  // a change has failed. Never cleared
 };
