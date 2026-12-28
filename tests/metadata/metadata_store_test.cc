@@ -27,12 +27,15 @@ namespace {
 
 using namespace std::chrono_literals;
 using ostore::data::ErrorCode;
+using ostore::metadata::Entry;
 using ostore::metadata::Location;
 using ostore::metadata::MetadataStore;
 
 // Every byte differs, so a byte in the wrong place shows.
-constexpr Location kA{0x0102030405060708, {0x1112131415161718, 0x2122232425262728}};
-constexpr Location kB{7, {0, 100}};
+constexpr Entry kA{0x3132333435363738,
+                   Location{0x0102030405060708, {0x1112131415161718, 0x2122232425262728}}};
+constexpr Entry kB{0x3132333435363739, Location{7, {0, 100}}};
+constexpr Entry kDeleted{0x4142434445464748, std::nullopt};
 
 [[nodiscard]] bool eventually(const std::function<bool()>& condition) {
     const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -92,34 +95,35 @@ protected:
 
 TEST_F(MetadataStoreTest, PutReplaceAndRemove) {
     EXPECT_EQ(store->get("x").value(), std::nullopt);
-    ASSERT_TRUE(store->put("x", kA));
+    ASSERT_TRUE(store->save("x", kA));
     EXPECT_EQ(store->get("x").value(), kA);
-    ASSERT_TRUE(store->put("x", kB));
+    ASSERT_TRUE(store->save("x", kB));
     EXPECT_EQ(store->get("x").value(), kB);
-    ASSERT_TRUE(store->remove("x"));
-    EXPECT_EQ(store->get("x").value(), std::nullopt);
-    EXPECT_TRUE(store->remove("x"));
+    ASSERT_TRUE(store->save("x", kDeleted));
+    EXPECT_EQ(store->get("x").value(), kDeleted);
+    ASSERT_TRUE(store->save("x", kA));
+    EXPECT_EQ(store->get("x").value(), kA);
 }
 
 TEST_F(MetadataStoreTest, AcknowledgedChangesSurvivePowerLoss) {
-    ASSERT_TRUE(store->put("kept", kA));
-    ASSERT_TRUE(store->put("replaced", kA));
-    ASSERT_TRUE(store->put("removed", kA));
+    ASSERT_TRUE(store->save("kept", kA));
+    ASSERT_TRUE(store->save("replaced", kA));
+    ASSERT_TRUE(store->save("removed", kA));
     lose_power();
     EXPECT_EQ(store->get("removed").value(), kA);
-    ASSERT_TRUE(store->put("replaced", kB));
-    ASSERT_TRUE(store->remove("removed"));
+    ASSERT_TRUE(store->save("replaced", kB));
+    ASSERT_TRUE(store->save("removed", kDeleted));
     lose_power();
     EXPECT_EQ(store->get("kept").value(), kA);
     EXPECT_EQ(store->get("replaced").value(), kB);
-    EXPECT_EQ(store->get("removed").value(), std::nullopt);
+    EXPECT_EQ(store->get("removed").value(), kDeleted);
 }
 
 TEST_F(MetadataStoreTest, ChangeIsHiddenUntilItIsFlushed) {
-    ASSERT_TRUE(store->put("x", kA));
+    ASSERT_TRUE(store->save("x", kA));
     const auto before = system->log_flushes();
     system->hold_log_flushes(true);
-    auto put = std::async(std::launch::async, [&] { return store->put("x", kB); });
+    auto put = std::async(std::launch::async, [&] { return store->save("x", kB); });
     const bool flushing = eventually([&] { return system->log_flushes() > before; });
     const auto during = store->get("x");
     const bool returned = put.wait_for(0s) == std::future_status::ready;
@@ -133,28 +137,28 @@ TEST_F(MetadataStoreTest, ChangeIsHiddenUntilItIsFlushed) {
 }
 
 TEST_F(MetadataStoreTest, FailedFlushRefusesChangesUntilRestart) {
-    ASSERT_TRUE(store->put("x", kA));
+    ASSERT_TRUE(store->save("x", kA));
     system->fail_flushes(".log");
-    const auto failed = store->put("x", kB);
+    const auto failed = store->save("x", kB);
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().code, ErrorCode::io);
 
     // The disk works again, but only a restart may accept changes.
     system->fail_flushes("");
-    const auto put = store->put("y", kB);
+    const auto put = store->save("y", kB);
     ASSERT_FALSE(put);
     EXPECT_EQ(put.error().code, ErrorCode::stopped);
-    EXPECT_FALSE(store->remove("x"));
+    EXPECT_FALSE(store->save("x", kDeleted));
     EXPECT_EQ(store->get("x").value(), kA);
     EXPECT_EQ(store->get("y").value(), std::nullopt);
 
     lose_power();
     EXPECT_EQ(store->get("x").value(), kA);
-    EXPECT_TRUE(store->put("y", kB));
+    EXPECT_TRUE(store->save("y", kB));
 }
 
 TEST_F(MetadataStoreTest, RefusesToOpenIfTheLogIsDamagedInTheMiddle) {
-    for (const auto* name : {"x", "y", "z"}) ASSERT_TRUE(store->put(name, kA));
+    for (const auto* name : {"x", "y", "z"}) ASSERT_TRUE(store->save(name, kA));
     store.reset();
     std::fstream file(log(), std::ios::in | std::ios::out | std::ios::binary);
     file.seekg(20);  // inside the first record
@@ -171,11 +175,11 @@ TEST_F(MetadataStoreTest, RefusesToOpenIfTheLogIsDamagedInTheMiddle) {
 
 // A crash can leave part of a change that was still being saved. It must not block the store.
 TEST_F(MetadataStoreTest, OpensIfAnUnacknowledgedChangeWasCutOff) {
-    for (const auto* name : {"x", "y"}) ASSERT_TRUE(store->put(name, kA));
+    for (const auto* name : {"x", "y"}) ASSERT_TRUE(store->save(name, kA));
     const auto path = log();
     const auto acknowledged = std::filesystem::file_size(path);
     system->fail_flushes(".log");
-    ASSERT_FALSE(store->put("z", kA));
+    ASSERT_FALSE(store->save("z", kA));
     store.reset();
     system->fail_flushes("");
     const auto written = std::filesystem::file_size(path);
@@ -191,13 +195,13 @@ TEST_F(MetadataStoreTest, OpensIfAnUnacknowledgedChangeWasCutOff) {
         EXPECT_EQ(store->get("x").value(), kA);
         EXPECT_EQ(store->get("y").value(), kA);
         EXPECT_EQ(store->get("z").value(), std::nullopt);
-        EXPECT_TRUE(store->put("z", kB));
+        EXPECT_TRUE(store->save("z", kB));
     }
 }
 
 // Each of these would otherwise open with changes missing, or as a new store.
 TEST_F(MetadataStoreTest, RefusesToOpenIfAFileIsMissing) {
-    ASSERT_TRUE(store->put("x", kA));
+    ASSERT_TRUE(store->save("x", kA));
     store.reset();
     for (const auto& name : {log().filename().string(), std::string("NEWEST_LOG"),
                              std::string("CURRENT")}) {
@@ -248,7 +252,7 @@ TEST_F(MetadataStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
     };
     for (int i = 0; i < 3; ++i) {
         open(directory);
-        ASSERT_TRUE(store->put(std::to_string(i), kA));
+        ASSERT_TRUE(store->save(std::to_string(i), kA));
         ++acknowledged;
     }
     store.reset();
@@ -262,7 +266,7 @@ TEST_F(MetadataStoreTest, PowerLossAtAnyStepLosesNothingAcknowledged) {
         for (int i = 0; i < copy.acknowledged; ++i) {
             EXPECT_EQ(store->get(std::to_string(i)).value(), kA);
         }
-        EXPECT_TRUE(store->put("new", kB));
+        EXPECT_TRUE(store->save("new", kB));
     }
 }
 
@@ -276,7 +280,7 @@ TEST_F(MetadataStoreTest, TracksLogsStartedWhileOpen) {
     const auto name = [](int i) { return std::string(4 << 20, 'n') + std::to_string(i); };
     const auto first = newest();
     int saved = 0;
-    while (newest() == first && saved < 40) ASSERT_TRUE(store->put(name(saved++), kA));
+    while (newest() == first && saved < 40) ASSERT_TRUE(store->save(name(saved++), kA));
     ASSERT_NE(newest(), first);
     lose_power();
     for (int i = 0; i < saved; ++i) EXPECT_EQ(store->get(name(i)).value(), kA);
@@ -284,12 +288,38 @@ TEST_F(MetadataStoreTest, TracksLogsStartedWhileOpen) {
     // If the name of the next log cannot be saved, changes are refused.
     system->fail_flushes("NEWEST_LOG");
     int more = saved;
-    while (more < saved + 40 && store->put(name(more), kA)) ++more;
+    while (more < saved + 40 && store->save(name(more), kA)) ++more;
     ASSERT_LT(more, saved + 40);
     system->fail_flushes("");
-    EXPECT_FALSE(store->put("x", kA));
+    EXPECT_FALSE(store->save("x", kA));
     lose_power();
     for (int i = 0; i < more; ++i) EXPECT_EQ(store->get(name(i)).value(), kA);
+}
+
+TEST_F(MetadataStoreTest, ChangesSavedOutsideTheLogSurviveItsLoss) {
+    ASSERT_TRUE(store->save("x", kA));
+    ASSERT_TRUE(store->save("y", kA));
+    ASSERT_TRUE(store->save("y", kDeleted));
+    ASSERT_TRUE(store->save_outside_log());
+    lose_power();
+    store.reset();
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.path().extension() == ".log") std::filesystem::resize_file(entry.path(), 0);
+    }
+    open(directory);
+    EXPECT_EQ(store->get("x").value(), kA);
+    EXPECT_EQ(store->get("y").value(), kDeleted);
+}
+
+TEST_F(MetadataStoreTest, FailureToSaveOutsideTheLogIsReported) {
+    ASSERT_TRUE(store->save("x", kA));
+    system->fail_flushes(".sst");
+    EXPECT_FALSE(store->save_outside_log());
+    EXPECT_FALSE(store->save("y", kB));
+    EXPECT_EQ(store->get("x").value(), kA);
+    system->fail_flushes("");
+    lose_power();
+    EXPECT_EQ(store->get("x").value(), kA);
 }
 
 TEST_F(MetadataStoreTest, WaitingChangesShareAFlush) {
@@ -299,7 +329,7 @@ TEST_F(MetadataStoreTest, WaitingChangesShareAFlush) {
     std::vector<std::future<bool>> puts;
     for (int i = 0; i <= kWaiting; ++i) {
         puts.push_back(std::async(std::launch::async, [this, i] {
-            return store->put(std::to_string(i), kA).has_value();
+            return store->save(std::to_string(i), kA).has_value();
         }));
     }
     const bool flushing = eventually([&] { return system->log_flushes() > before; });

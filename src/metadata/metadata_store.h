@@ -26,8 +26,17 @@ struct Location {
     bool operator==(const Location&) const = default;
 };
 
-// Finds objects by name. A name is here only if its object is complete, so saving a location is
-// the moment a PUT takes effect. Several threads may use it at the same time.
+// The last change to a name. A deleted name keeps its entry, so that it cannot be mistaken for
+// one whose location was lost.
+struct Entry {
+    std::uint64_t change;              // a higher number is a later change
+    std::optional<Location> location;  // nothing if the object was deleted
+
+    bool operator==(const Entry&) const = default;
+};
+
+// Finds objects by name. A location is here only if its object is complete, so saving it is the
+// moment a PUT takes effect. Several threads may use it at the same time.
 class MetadataStore {
 public:
     // Opens the store in this directory, or makes a new one if the directory is empty. The
@@ -40,18 +49,19 @@ public:
         const std::string& directory, rocksdb::Env* env = nullptr);
     ~MetadataStore();
 
-    // Points the name at these bytes, which must already be on permanent storage. Replaces any
-    // earlier location: of two overlapping calls, the one saved last wins.
+    // Replaces the name's entry. The bytes at its location must already be on permanent storage.
+    // Does not compare change numbers: of two overlapping calls, the one saved last wins.
     //
-    // put() and remove() return once the change is on permanent storage. After an error the
-    // change may still appear after a restart, and all later changes are refused until then.
-    [[nodiscard]] data::Result<void> put(std::string_view name, const Location& location);
+    // Returns once the change is on permanent storage. After an error the change may still
+    // appear after a restart, and all later changes are refused until then.
+    [[nodiscard]] data::Result<void> save(std::string_view name, const Entry& entry);
 
-    // Succeeds if the name is not here.
-    [[nodiscard]] data::Result<void> remove(std::string_view name);
+    // Returns nothing if the name was never saved. Works even if changes are refused.
+    [[nodiscard]] data::Result<std::optional<Entry>> get(std::string_view name) const;
 
-    // Returns nothing if the name is not here. Works even if changes are refused.
-    [[nodiscard]] data::Result<std::optional<Location>> get(std::string_view name) const;
+    // Once this returns, losing the log no longer loses the changes saved before the call.
+    // An error also makes the store refuse all later changes until a restart.
+    [[nodiscard]] data::Result<void> save_outside_log();
 
 private:
     MetadataStore(std::unique_ptr<rocksdb::Env> env, std::unique_ptr<rocksdb::DB> db);

@@ -15,23 +15,32 @@ using data::Error;
 using data::ErrorCode;
 using data::Result;
 
-// A saved location is a format number, then the file, offset and size, lowest byte first.
-constexpr char kFormat = 1;
+// A saved entry is a format number, then the change number, then the location's file, offset and
+// size. A deleted name has no location. Numbers are lowest byte first.
+constexpr char kFormat = 2;
 constexpr std::size_t kNumberSize = 8;
-constexpr std::size_t kEncodedSize = 1 + 3 * kNumberSize;
+constexpr std::size_t kDeletedSize = 1 + kNumberSize;
+constexpr std::size_t kLocatedSize = 1 + 4 * kNumberSize;
 
-std::string encode(const Location& location) {
+std::string encode(const Entry& entry) {
     std::string bytes(1, kFormat);
-    for (const auto number : {location.file, location.range.offset, location.range.size}) {
+    const auto append = [&](std::uint64_t number) {
         for (std::size_t i = 0; i < kNumberSize; ++i) {
             bytes.push_back(static_cast<char>(number >> (8 * i) & 0xff));
         }
+    };
+    append(entry.change);
+    if (entry.location) {
+        append(entry.location->file);
+        append(entry.location->range.offset);
+        append(entry.location->range.size);
     }
     return bytes;
 }
 
-std::optional<Location> decode(std::string_view bytes) {
-    if (bytes.size() != kEncodedSize || bytes[0] != kFormat) return std::nullopt;
+std::optional<Entry> decode(std::string_view bytes) {
+    const bool deleted = bytes.size() == kDeletedSize;
+    if ((!deleted && bytes.size() != kLocatedSize) || bytes[0] != kFormat) return std::nullopt;
     const auto number = [&](std::size_t index) {
         std::uint64_t value = 0;
         for (std::size_t i = 0; i < kNumberSize; ++i) {
@@ -40,7 +49,8 @@ std::optional<Location> decode(std::string_view bytes) {
         }
         return value;
     };
-    return Location{number(0), {number(1), number(2)}};
+    if (deleted) return Entry{number(0), std::nullopt};
+    return Entry{number(0), Location{number(1), {number(2), number(3)}}};
 }
 
 rocksdb::Slice slice(std::string_view text) { return {text.data(), text.size()}; }
@@ -87,26 +97,28 @@ MetadataStore::MetadataStore(std::unique_ptr<rocksdb::Env> env, std::unique_ptr<
     : env_(std::move(env)), db_(std::move(db)) {}
 MetadataStore::~MetadataStore() = default;
 
-Result<void> MetadataStore::put(std::string_view name, const Location& location) {
+Result<void> MetadataStore::save(std::string_view name, const Entry& entry) {
     if (auto accepting = check_accepting(); !accepting) return accepting;
-    return finish(db_->Put(durable(), slice(name), encode(location)));
+    return finish(db_->Put(durable(), slice(name), encode(entry)));
 }
 
-Result<void> MetadataStore::remove(std::string_view name) {
-    if (auto accepting = check_accepting(); !accepting) return accepting;
-    return finish(db_->Delete(durable(), slice(name)));
-}
-
-Result<std::optional<Location>> MetadataStore::get(std::string_view name) const {
+Result<std::optional<Entry>> MetadataStore::get(std::string_view name) const {
     std::string bytes;
     const auto status = db_->Get(rocksdb::ReadOptions(), slice(name), &bytes);
     if (status.IsNotFound()) return std::nullopt;
     if (!status.ok()) return to_error(status);
-    const auto location = decode(bytes);
-    if (!location) {
-        return std::unexpected(Error{ErrorCode::corrupt, "metadata: unknown location format"});
+    const auto entry = decode(bytes);
+    if (!entry) {
+        return std::unexpected(Error{ErrorCode::corrupt, "metadata: unknown entry format"});
     }
-    return location;
+    return entry;
+}
+
+Result<void> MetadataStore::save_outside_log() {
+    if (auto accepting = check_accepting(); !accepting) return accepting;
+    rocksdb::FlushOptions options;
+    options.wait = true;
+    return finish(db_->Flush(options));
 }
 
 Result<void> MetadataStore::check_accepting() const {
