@@ -1,4 +1,4 @@
-#include "metadata/manifest.h"
+#include "lsm/manifest.h"
 
 #include <gtest/gtest.h>
 

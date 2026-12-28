@@ -6,7 +6,7 @@
 #include <span>
 #include <vector>
 
-#include "metadata/file.h"
+#include "lsm/file.h"
 
 // A disk that outlives the store using it. `cached` is what the operating system would show;
 // `durable` is what would survive a power failure.

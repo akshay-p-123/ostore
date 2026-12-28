@@ -3,7 +3,7 @@
 
 usage: kinds.py TRACE
 
-Kinds come from key names seen in experiment 002, so check them again for other AutoMQ versions.
+Kinds come from key names seen in traces of AutoMQ 1.7.5, so check them again for other AutoMQ versions.
 """
 import re
 import sys

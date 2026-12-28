@@ -15,11 +15,11 @@
 #include <utility>
 #include <vector>
 
-#include "metadata/error.h"
-#include "metadata/file.h"
-#include "metadata/log.h"
-#include "metadata/manifest.h"
-#include "metadata/sorted_file.h"
+#include "lsm/error.h"
+#include "lsm/file.h"
+#include "lsm/log.h"
+#include "lsm/manifest.h"
+#include "lsm/sorted_file.h"
 
 namespace ostore {
 

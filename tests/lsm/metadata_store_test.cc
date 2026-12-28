@@ -1,4 +1,4 @@
-#include "metadata/metadata_store.h"
+#include "lsm/metadata_store.h"
 
 #include <gtest/gtest.h>
 
@@ -18,7 +18,7 @@
 #include <thread>
 #include <unistd.h>
 
-#include "metadata/manifest.h"
+#include "lsm/manifest.h"
 #include "simulated_directory.h"
 
 namespace ostore {

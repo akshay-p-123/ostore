@@ -1,11 +1,11 @@
-#include "metadata/log.h"
+#include "lsm/log.h"
 
 #include <algorithm>
 #include <array>
 #include <string_view>
 #include <utility>
 
-#include "metadata/bytes.h"
+#include "lsm/bytes.h"
 
 namespace ostore {
 namespace { //hides functions to inside this file

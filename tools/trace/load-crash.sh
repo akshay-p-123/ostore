@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Experiment 002, crash run: kill the AutoMQ node during writes, restart it, then check that every
+# Kill the AutoMQ node during writes, restart it, then check that every
 # acknowledged record can still be read.
 # usage: load-crash.sh TOPIC OUTPUT_DIR
 set -euo pipefail

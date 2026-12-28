@@ -1,4 +1,4 @@
-// Puts the same load on our metadata store and on RocksDB. The plan is docs/experiments/003.
+// Puts the same load on our metadata store and on RocksDB.
 //
 //   metadata_bench ENGINE DIRECTORY OUTPUT names=N seconds=S clients=N [rate=PUTS_PER_SECOND]
 //
@@ -35,8 +35,8 @@
 #include <type_traits>
 #include <vector>
 
-#include "metadata/file.h"
-#include "metadata/metadata_store.h"
+#include "lsm/file.h"
+#include "lsm/metadata_store.h"
 
 namespace {
 

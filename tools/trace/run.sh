@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 export OSTORE_ROOT=$ROOT KAFKA_VERSION=4.4.0-0.53
 export PATH="$PATH:/Applications/Docker.app/Contents/Resources/bin"
-SYSTEM=${TRACE_SYSTEM:-inkless}   # inkless (experiment 001) or automq (experiment 002)
+SYSTEM=${TRACE_SYSTEM:-inkless}   # inkless or automq
 case $SYSTEM in
   inkless)
     DATA=$ROOT/docs/experiments/data/001

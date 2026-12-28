@@ -1,9 +1,9 @@
 #!/bin/bash
-# Runs experiment 003 inside the Linux container, one run at a time:
+# Compares our metadata store with RocksDB inside the Linux container, one run at a time:
 #   tools/dev/run.sh tools/bench/metadata.sh trial    a few minutes, to check the benchmark
 #   tools/dev/run.sh tools/bench/metadata.sh full     the approved plan
 # Test data goes to a new directory in /build, which must be on the disk being measured. Results
-# go to a new directory in docs/experiments/data/003.
+# go to a new directory, set in `results` below.
 set -euo pipefail
 case "${1:-}" in
   trial) names=100000 short=5 long=20 repetitions=1 ;;
