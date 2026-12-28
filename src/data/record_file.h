@@ -30,6 +30,8 @@ public:
     // Every record starts at a multiple of this, so a scan can find the next one after damage.
     static constexpr std::uint64_t kAlignment = 4096;
     static constexpr std::size_t kMaxNameSize = 65535;
+    // Each block of an object has its own checksum, so a part can be checked without the rest.
+    static constexpr std::uint64_t kBlockSize = 4096;
 
     // `file` must be new and empty. `id` must be random and never shown to clients: it is what
     // keeps an object's bytes from passing for a record.
@@ -41,8 +43,9 @@ public:
     // After an error, the change may still be found by a scan.
     [[nodiscard]] Result<Range> append(const Change& change, std::span<const std::byte> bytes);
 
-    // `range` must come from a successful append.
-    [[nodiscard]] Result<std::vector<std::byte>> read(Range range) const;
+    // Returns part of an object, or an error if a block it touches is damaged. `object` must come
+    // from a successful append. `part` is relative to the object's start and must be inside it.
+    [[nodiscard]] Result<std::vector<std::byte>> read(Range object, Range part) const;
 
 private:
     RecordFile(std::unique_ptr<File> file, std::uint64_t id, std::uint64_t size_limit);

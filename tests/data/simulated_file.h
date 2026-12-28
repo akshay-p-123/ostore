@@ -53,6 +53,16 @@ public:
         unreadable_offset_ = offset;
     }
 
+    // Changes a byte that was already saved.
+    void damage(std::uint64_t offset) {
+        std::lock_guard lock(mutex_);
+        cached_.at(offset) ^= std::byte{0xff};
+    }
+
+    std::uint64_t bytes_read() const {
+        std::lock_guard lock(mutex_);
+        return bytes_read_;
+    }
     std::uint64_t flushes_started() const {
         std::lock_guard lock(mutex_);
         return flushes_;
@@ -90,6 +100,7 @@ private:
     std::vector<Write> dirty_;  // written, and not yet taken by a flush
     std::vector<std::byte> durable_;
     std::uint64_t flushes_ = 0;
+    std::uint64_t bytes_read_ = 0;
     std::uint64_t allowed_flushes_ = kNever;
     std::uint64_t failing_flush_ = kNever;
     std::uint64_t paused_offset_ = kNever;
@@ -127,6 +138,7 @@ public:
         if (offset <= disk_.unreadable_offset_ && disk_.unreadable_offset_ < offset + size) {
             return failure();
         }
+        disk_.bytes_read_ += size;
         const auto from = disk_.cached_.begin() + static_cast<std::ptrdiff_t>(offset);
         return std::vector<std::byte>(from, from + static_cast<std::ptrdiff_t>(size));
     }

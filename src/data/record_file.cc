@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <concepts>
-#include <new>
 #include <string_view>
 #include <utility>
 
@@ -13,18 +12,18 @@
 //   file start     marker u64, file id u64, checksum u64
 //   record         marker u32, change number u64, removed u8, name size u16, object size u64,
 //                  name, checksum u64 of everything before it in the record,
-//                  object, checksum u64 of the object
+//                  object, checksum u64 of each kBlockSize bytes of it (the last may be shorter)
 //
 // Zeros fill each up to a multiple of kAlignment. Checksums are XXH3 with the file id as seed.
 namespace ostore::data {
 namespace {
 
-constexpr std::uint64_t kFileMarker = 0x31304154'4144534f;  // "OSDATA01"
+constexpr std::uint64_t kFileMarker = 0x32304154'4144534f;  // "OSDATA02"
 constexpr std::uint32_t kRecordMarker = 0x4345524f;         // "OREC"
 constexpr std::size_t kChecksumSize = 8;
 constexpr std::size_t kFileStartSize = 8 + 8 + kChecksumSize;
 constexpr std::size_t kFixedSize = 4 + 8 + 1 + 2 + 8;  // a record up to its name
-constexpr std::uint64_t kReadSize = std::uint64_t{1} << 20;
+constexpr std::uint64_t kBlocksPerRead = 256;           // when a whole object is checked
 
 using Bytes = std::vector<std::byte>;
 
@@ -82,25 +81,59 @@ Result<std::optional<FoundRecord>> read_header(File& file, std::uint64_t id, std
                        {start + kFixedSize + name_size + kChecksumSize, object_size}};
 }
 
-// Reads in parts, because an object can be large.
-Result<bool> object_is_complete(File& file, std::uint64_t id, Range range, std::uint64_t end) {
-    const auto left = end - range.offset;
-    if (left < kChecksumSize || range.size > left - kChecksumSize) return false;
-    const std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> state(XXH3_createState(),
-                                                                         &XXH3_freeState);
-    if (!state) throw std::bad_alloc();
-    XXH3_64bits_reset_withSeed(state.get(), id);
-    for (std::uint64_t done = 0; done < range.size;) {
-        const auto size = std::min(kReadSize, range.size - done);
-        const auto part = file.read(range.offset + done, size);
-        if (!part) return std::unexpected(part.error());
-        XXH3_64bits_update(state.get(), part->data(), part->size());
-        done += size;
+std::uint64_t block_count(std::uint64_t object_size) {
+    return object_size / RecordFile::kBlockSize + (object_size % RecordFile::kBlockSize != 0);
+}
+
+// Reads the blocks from `first` up to `last`, and fails if one does not match its checksum.
+// `read` takes an offset in the file and a size.
+Result<Bytes> read_blocks(const auto& read, std::uint64_t id, Range object, std::uint64_t first,
+                          std::uint64_t last) {
+    if (first == last) return Bytes();
+    const auto begin = first * RecordFile::kBlockSize;
+    const auto end = std::min(last * RecordFile::kBlockSize, object.size);
+    auto bytes = read(object.offset + begin, end - begin);
+    if (!bytes) return bytes;
+    const auto checksums = read(object.offset + object.size + first * kChecksumSize,
+                                (last - first) * kChecksumSize);
+    if (!checksums) return checksums;
+
+    std::span<const std::byte> blocks(*bytes);
+    std::span<const std::byte> stored(*checksums);
+    for (auto block = first; block < last; ++block) {
+        const auto size = std::min<std::size_t>(RecordFile::kBlockSize, blocks.size());
+        if (checksum(id, blocks.first(size)) != take_number<std::uint64_t>(stored)) {
+            return std::unexpected(
+                Error{ErrorCode::corrupt, "block " + std::to_string(block) + " of the object at " +
+                                              std::to_string(object.offset) + " is damaged"});
+        }
+        blocks = blocks.subspan(size);
     }
-    const auto stored = file.read(range.offset + range.size, kChecksumSize);
-    if (!stored) return std::unexpected(stored.error());
-    std::span<const std::byte> rest(*stored);
-    return XXH3_64bits_digest(state.get()) == take_number<std::uint64_t>(rest);
+    return bytes;
+}
+
+// Where the object's last checksum ends, or nothing if the file ends before that.
+std::optional<std::uint64_t> end_of_record(Range object, std::uint64_t file_end) {
+    const auto left = file_end - object.offset;
+    if (object.size > left) return std::nullopt;
+    const auto checksums = block_count(object.size) * kChecksumSize;
+    if (checksums > left - object.size) return std::nullopt;
+    return object.offset + object.size + checksums;
+}
+
+// Reads in parts, because an object can be large. Fails if a block is damaged.
+Result<void> check_object(File& file, std::uint64_t id, Range object) {
+    const auto read = [&](std::uint64_t offset, std::uint64_t size) {
+        return file.read(offset, size);
+    };
+    const auto count = block_count(object.size);
+    for (std::uint64_t first = 0; first < count; first += kBlocksPerRead) {
+        const auto last = std::min(first + kBlocksPerRead, count);
+        if (const auto part = read_blocks(read, id, object, first, last); !part) {
+            return std::unexpected(part.error());
+        }
+    }
+    return {};
 }
 
 Result<std::uint64_t> read_id(File& file, std::uint64_t end) {
@@ -146,7 +179,8 @@ Result<Range> RecordFile::append(const Change& change, std::span<const std::byte
         return std::unexpected(Error{ErrorCode::invalid, "a DELETE has no bytes"});
     }
     const auto header_size = kFixedSize + change.name.size() + kChecksumSize;
-    const auto padded_size = align(header_size + bytes.size() + kChecksumSize);
+    const auto padded_size =
+        align(header_size + bytes.size() + block_count(bytes.size()) * kChecksumSize);
     Bytes record;
     record.reserve(padded_size);
     append_number(record, kRecordMarker);
@@ -158,7 +192,11 @@ Result<Range> RecordFile::append(const Change& change, std::span<const std::byte
     record.insert(record.end(), name.begin(), name.end());
     append_number(record, checksum(id_, record));
     record.insert(record.end(), bytes.begin(), bytes.end());
-    append_number(record, checksum(id_, bytes));
+    for (auto rest = bytes; !rest.empty();) {
+        const auto block = rest.first(std::min<std::size_t>(kBlockSize, rest.size()));
+        append_number(record, checksum(id_, block));
+        rest = rest.subspan(block.size());
+    }
     record.resize(padded_size);
 
     // Everything appended to the file is a multiple of kAlignment long, so this starts at one.
@@ -167,7 +205,23 @@ Result<Range> RecordFile::append(const Change& change, std::span<const std::byte
     return Range{saved->offset + header_size, bytes.size()};
 }
 
-Result<Bytes> RecordFile::read(Range range) const { return file_.read(range); }
+Result<Bytes> RecordFile::read(Range object, Range part) const {
+    if (part.offset > object.size || part.size > object.size - part.offset) {
+        return std::unexpected(Error{ErrorCode::invalid, "the range is not inside the object"});
+    }
+    if (part.size == 0) return Bytes();
+    const auto read = [&](std::uint64_t offset, std::uint64_t size) {
+        return file_.read({offset, size});
+    };
+    const auto first = part.offset / kBlockSize;
+    auto bytes = read_blocks(read, id_, object, first, block_count(part.offset + part.size));
+    if (!bytes) return bytes;
+    // Drop what the first and last blocks hold outside the range.
+    const auto extra = static_cast<std::ptrdiff_t>(part.offset - first * kBlockSize);
+    bytes->erase(bytes->begin(), bytes->begin() + extra);
+    bytes->resize(part.size);
+    return bytes;
+}
 
 Result<ScanResult> scan(File& file) {
     const auto end = file.size();
@@ -182,32 +236,32 @@ Result<ScanResult> scan(File& file) {
         unknown.reset();
     };
     // A part the disk cannot read is treated as damaged, so that the rest is still found.
-    const auto or_damaged = [&](auto read, auto damaged) {
-        if (read) return *read;
-        if (!result.read_error) result.read_error = read.error();
-        return damaged;
+    const auto note = [&](const Error& error) {
+        if (error.code != ErrorCode::corrupt && !result.read_error) result.read_error = error;
     };
     for (auto start = RecordFile::kAlignment; start < *end;) {
-        const auto record =
-            or_damaged(read_header(file, *id, start, *end), std::optional<FoundRecord>());
-        if (!record) {
+        const auto record = read_header(file, *id, start, *end);
+        if (!record) note(record.error());
+        if (!record || !*record) {
             // The size is unknown, so the next record could start at any multiple.
             if (!unknown) unknown = start;
             start += RecordFile::kAlignment;
             continue;
         }
         finish_unknown(start);
-        const auto range = record->range;
-        const bool complete = or_damaged(object_is_complete(file, *id, range, *end), false);
-        // Compared this way round because adding a huge size could overflow.
-        const auto left = *end - range.offset;
-        const auto next = range.size > left || left - range.size < kChecksumSize
-                              ? *end
-                              : std::min(*end, align(range.offset + range.size + kChecksumSize));
+        const auto& found = **record;
+        const auto record_end = end_of_record(found.range, *end);
+        const auto next = record_end ? std::min(*end, align(*record_end)) : *end;
+        bool complete = record_end.has_value();
         if (complete) {
-            result.records.push_back(*record);
+            const auto checked = check_object(file, *id, found.range);
+            if (!checked) note(checked.error());
+            complete = checked.has_value();
+        }
+        if (complete) {
+            result.records.push_back(found);
         } else {
-            result.suspects.push_back({{start, next - start}, *record});
+            result.suspects.push_back({{start, next - start}, found});
         }
         start = next;
     }
