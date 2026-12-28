@@ -19,6 +19,10 @@ class SimulatedDisk {
 public:
     static constexpr std::uint64_t kNever = std::numeric_limits<std::uint64_t>::max();
 
+    SimulatedDisk() = default;
+    // The disk after a restart, with these bytes on it.
+    explicit SimulatedDisk(std::vector<std::byte> bytes) : cached_(bytes), durable_(std::move(bytes)) {}
+
     // Flushes are numbered from 1. Those after `last` wait until this is raised.
     void allow_flushes(std::uint64_t last) {
         std::lock_guard lock(mutex_);
@@ -42,6 +46,11 @@ public:
     void fail_write_at(std::uint64_t offset) {
         std::lock_guard lock(mutex_);
         failing_offset_ = offset;
+    }
+    // Every read that includes this byte fails, as with a bad sector.
+    void fail_reads_of(std::uint64_t offset) {
+        std::lock_guard lock(mutex_);
+        unreadable_offset_ = offset;
     }
 
     std::uint64_t flushes_started() const {
@@ -85,6 +94,7 @@ private:
     std::uint64_t failing_flush_ = kNever;
     std::uint64_t paused_offset_ = kNever;
     std::uint64_t failing_offset_ = kNever;
+    std::uint64_t unreadable_offset_ = kNever;
     bool write_is_paused_ = false;
 };
 
@@ -114,8 +124,16 @@ public:
             return std::unexpected(
                 ostore::data::Error{ostore::data::ErrorCode::corrupt, "file ends too early"});
         }
+        if (offset <= disk_.unreadable_offset_ && disk_.unreadable_offset_ < offset + size) {
+            return failure();
+        }
         const auto from = disk_.cached_.begin() + static_cast<std::ptrdiff_t>(offset);
         return std::vector<std::byte>(from, from + static_cast<std::ptrdiff_t>(size));
+    }
+
+    ostore::data::Result<std::uint64_t> size() override {
+        std::lock_guard lock(disk_.mutex_);
+        return disk_.cached_.size();
     }
 
     ostore::data::Result<void> flush() override {

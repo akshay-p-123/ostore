@@ -1,6 +1,7 @@
 #include "data/file.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -59,6 +60,12 @@ public:
             done += static_cast<std::size_t>(n);
         }
         return bytes;
+    }
+
+    Result<std::uint64_t> size() override {
+        struct stat status;
+        if (::fstat(fd_.get(), &status) != 0) return io_error("fstat");
+        return static_cast<std::uint64_t>(status.st_size);
     }
 
     Result<void> flush() override {

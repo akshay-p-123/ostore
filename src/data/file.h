@@ -26,6 +26,8 @@ public:
     [[nodiscard]] virtual Result<std::vector<std::byte>> read(std::uint64_t offset,
                                                               std::size_t size) = 0;
 
+    [[nodiscard]] virtual Result<std::uint64_t> size() = 0;
+
     // On success, everything written before the call is on permanent storage. After a failure,
     // a later flush can succeed although the earlier bytes were never saved.
     [[nodiscard]] virtual Result<void> flush() = 0;
