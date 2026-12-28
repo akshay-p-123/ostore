@@ -223,6 +223,52 @@ TEST_F(ObjectStoreTest, SameWinnerBeforeAndAfterARestore) {
     }
 }
 
+TEST_F(ObjectStoreTest, ChangesToDifferentNamesAtTheSameTime) {
+    constexpr int kThreads = 4;
+    constexpr int kNames = 20;  // per thread
+    const auto name = [](int thread, int i) {
+        return std::to_string(thread) + "-" + std::to_string(i);
+    };
+    const auto bytes = [](int thread, int i) { return filled(5000, thread * kNames + i); };
+    const auto is_removed = [](int i) { return i % 3 == 0; };
+    const auto is_right = [&](int thread, int i) {
+        const auto got = store->get(name(thread, i));
+        return got && (is_removed(i) ? !*got : *got == bytes(thread, i));
+    };
+
+    std::vector<std::future<int>> threads;
+    for (int thread = 0; thread < kThreads; ++thread) {
+        threads.push_back(std::async(std::launch::async, [&, thread] {
+            int right = 0;
+            for (int i = 0; i < kNames; ++i) {
+                const auto saved = store->put(name(thread, i), bytes(thread, i));
+                const auto got = store->get(name(thread, i));
+                const bool read_back = saved && got && *got == bytes(thread, i);
+                const bool removed = !is_removed(i) || store->remove(name(thread, i));
+                right += read_back && removed && is_right(thread, i);
+            }
+            return right;
+        }));
+    }
+    for (auto& thread : threads) EXPECT_EQ(thread.get(), kNames);
+
+    // Once with RocksDB's log, and once restored from the data file alone.
+    const auto original = directory;
+    store.reset();
+    for (const bool lose_log : {false, true}) {
+        SCOPED_TRACE(lose_log ? "log lost" : "log kept");
+        directory = root / (lose_log ? "lost" : "kept");
+        fs::copy(original, directory, fs::copy_options::recursive);
+        if (lose_log) {
+            ASSERT_NO_FATAL_FAILURE(empty_log());
+        }
+        ASSERT_NO_FATAL_FAILURE(open());
+        for (int thread = 0; thread < kThreads; ++thread) {
+            for (int i = 0; i < kNames; ++i) EXPECT_TRUE(is_right(thread, i)) << name(thread, i);
+        }
+    }
+}
+
 TEST_F(ObjectStoreTest, DataFileCutShortIsReportedAndNeverGivesWrongBytes) {
     put("x", filled(5000, 1));
     put("y", filled(5000, 2));
