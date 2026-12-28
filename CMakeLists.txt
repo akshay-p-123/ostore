@@ -17,6 +17,13 @@ endif()
 set(INSTALL_GTEST OFF)
 add_subdirectory(/usr/src/googletest googletest EXCLUDE_FROM_ALL)
 
+add_library(data
+  src/data/data_file.cc
+  src/data/file.cc)
+target_include_directories(data PUBLIC src)
+target_compile_options(data PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(data PUBLIC Threads::Threads)
+
 # Our own LSM tree. The store does not use it: it is kept to compare with RocksDB.
 add_library(lsm
   bench/lsm/file.cc
@@ -29,6 +36,11 @@ target_compile_options(lsm PRIVATE -Wall -Wextra -Wconversion -Werror)
 
 enable_testing()
 include(GoogleTest)
+add_executable(data_test tests/data/data_file_test.cc)
+target_compile_options(data_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(data_test PRIVATE data GTest::gtest_main)
+gtest_discover_tests(data_test)
+
 add_executable(lsm_test
   tests/lsm/manifest_test.cc
   tests/lsm/metadata_store_test.cc
