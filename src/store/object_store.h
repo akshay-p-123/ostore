@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +42,8 @@ struct Problem {
     std::optional<std::string> name;  // if it could be read
 };
 
-// The objects on one node. Several threads may use it at the same time.
+// The objects on one node. Several threads may use it at the same time. While the disk is more than
+// 75% full, the store reclaims space by itself.
 class ObjectStore {
 public:
     // Tests replace these with versions that can fail.
@@ -60,6 +62,8 @@ public:
         // Runs in a GET, between finding the object's location and using it.
         std::function<void()> after_lookup = [] {};
         std::uint64_t file_size_limit = data::DataFile::kSizeLimit;
+        // How often the store checks whether the disk is full enough to reclaim space.
+        std::chrono::milliseconds check_interval = std::chrono::minutes(1);
     };
 
     // Opens the store in this directory, or makes a new one if the directory is empty. Restores
@@ -70,6 +74,8 @@ public:
         const std::string& directory) {
         return open(directory, System{});
     }
+    // Stops reclaiming space after the current object. Finishes the data files, so that the next
+    // start does not scan them.
     ~ObjectStore();
 
     // Both return once the change is on permanent storage. After an error, the change may still
@@ -86,6 +92,9 @@ public:
     // to another file. A file that a GET is reading stays until a later call. After an error every
     // object is still correct, and a later call tries again.
     [[nodiscard]] data::Result<void> reclaim();
+
+    // Why the store could not reclaim space by itself, until it succeeds.
+    [[nodiscard]] std::optional<data::Error> reclaim_error() const;
 
     [[nodiscard]] const std::vector<Problem>& problems() const { return problems_; }
 
@@ -115,8 +124,8 @@ private:
     [[nodiscard]] data::Result<DataFile> create_file(std::uint64_t highest);
     // Replaces the current file, which is full. Releases the lock while it works.
     [[nodiscard]] data::Result<void> replace_current(std::unique_lock<std::mutex>& lock);
-    // Empties and deletes files that are dead enough. `live` has the size of the live records in
-    // each file.
+    // Empties and deletes files that are dead enough, until the store closes. `live` has the size
+    // of the live records in each file.
     [[nodiscard]] data::Result<void> copy_from_files(
         const std::map<std::uint64_t, std::uint64_t>& live);
     // Copies an object to the file for copies, and saves its new location unless the object has
@@ -131,8 +140,12 @@ private:
     // Forgets these deleted names, except those that have changed since they were read.
     [[nodiscard]] data::Result<void> forget(
         std::span<const std::pair<std::string, metadata::Entry>> deleted);
-    // Marks full files as finished, until the store closes.
+    // Marks full files as finished, until there will be no more of them.
     void finish_files();
+    // Calls `reclaim` while the disk is full, until the store closes.
+    void reclaim_when_full();
+    [[nodiscard]] data::Result<bool> is_disk_full() const;
+    [[nodiscard]] bool is_closing() const;
 
     const std::string directory_;
     const System system_;
@@ -151,8 +164,11 @@ private:
     bool replacing_ = false;                     // a new file is being made
     std::vector<DataFile*> full_;                // not yet marked as finished
     std::set<std::string, std::less<>> locked_;  // names with a change in progress
+    std::optional<data::Error> reclaim_error_;
     bool closing_ = false;
-    std::thread finisher_;
+    std::condition_variable closing_changed_;  // apart, so that changes do not wake `reclaimer_`
+    bool all_full_ = false;                    // no file will be added to `full_`
+    std::thread finisher_, reclaimer_;
 };
 
 }  // namespace ostore::store

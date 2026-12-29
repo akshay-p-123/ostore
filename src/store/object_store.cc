@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <limits>
 #include <random>
@@ -65,10 +66,20 @@ ObjectStore::ObjectStore(std::string directory, System system)
     : directory_(std::move(directory)), system_(std::move(system)) {}
 
 ObjectStore::~ObjectStore() {
-    if (!finisher_.joinable()) return;
     {
         std::lock_guard lock(mutex_);
         closing_ = true;
+        closing_changed_.notify_all();
+    }
+    // This must end first. A copy that is saved in a file after the file was marked as finished
+    // could not be found again if RocksDB lost its location.
+    if (reclaimer_.joinable()) reclaimer_.join();
+    if (!finisher_.joinable()) return;
+    {
+        std::lock_guard lock(mutex_);
+        full_.push_back(current_);
+        if (copies_ != nullptr) full_.push_back(copies_);
+        all_full_ = true;
         changed_.notify_all();
     }
     finisher_.join();
@@ -148,6 +159,7 @@ Result<std::unique_ptr<ObjectStore>> ObjectStore::open(const std::string& direct
         store->files_.at(number).finished = true;
     }
     store->finisher_ = std::thread([&store = *store] { store.finish_files(); });
+    store->reclaimer_ = std::thread([&store = *store] { store.reclaim_when_full(); });
     return store;
 }
 
@@ -281,14 +293,14 @@ void ObjectStore::finish_files() {
     const auto is_ready = [](const DataFile* file) { return file->changing == 0; };
     std::unique_lock lock(mutex_);
     while (true) {
-        changed_.wait(lock, [&] { return closing_ || std::ranges::any_of(full_, is_ready); });
+        changed_.wait(lock, [&] { return all_full_ || std::ranges::any_of(full_, is_ready); });
         std::vector<std::uint64_t> ready;
         for (const auto* file : full_) {
             if (is_ready(file) && !file->failed) ready.push_back(file->number);
         }
         std::erase_if(full_, is_ready);
         if (ready.empty()) {
-            if (closing_) return;
+            if (all_full_) return;
             continue;
         }
         lock.unlock();
@@ -304,6 +316,48 @@ void ObjectStore::finish_files() {
             file.copied.clear();
         }
     }
+}
+
+void ObjectStore::reclaim_when_full() {
+    using Clock = std::chrono::steady_clock;
+    Clock::duration pause = system_.check_interval;
+    std::unique_lock lock(mutex_);
+    while (!closing_changed_.wait_for(lock, pause, [&] { return closing_; })) {
+        lock.unlock();
+        pause = system_.check_interval;
+        const auto full = is_disk_full();
+        Result<void> result;
+        if (!full) {
+            result = std::unexpected(full.error());
+        } else if (*full) {
+            const auto start = Clock::now();
+            result = reclaim();
+            // Leaves most of the disk's time to clients, however slow the disk is.
+            pause = std::max(pause, 10 * (Clock::now() - start));
+        }
+        lock.lock();
+        if (!result) {
+            reclaim_error_ = result.error();
+        } else if (*full) {
+            reclaim_error_.reset();
+        }
+    }
+}
+
+std::optional<Error> ObjectStore::reclaim_error() const {
+    std::lock_guard lock(mutex_);
+    return reclaim_error_;
+}
+
+Result<bool> ObjectStore::is_disk_full() const {
+    const auto used = system_.used_share(directory_);
+    if (!used) return std::unexpected(used.error());
+    return *used > 0.75;
+}
+
+bool ObjectStore::is_closing() const {
+    std::lock_guard lock(mutex_);
+    return closing_;
 }
 
 Result<void> ObjectStore::reclaim() {
@@ -349,7 +403,7 @@ Result<void> ObjectStore::reclaim() {
     });
     if (auto done = copy_from_files(live); !done && result) result = done;
     constexpr std::size_t kGroup = 1000;  // names that share a flush
-    for (std::span rest(deleted); !rest.empty();) {
+    for (std::span rest(deleted); !rest.empty() && !is_closing();) {
         const auto group = rest.first(std::min(kGroup, rest.size()));
         rest = rest.subspan(group.size());
         if (auto forgotten = forget(group); !forgotten) return forgotten;
@@ -363,11 +417,6 @@ Result<void> ObjectStore::copy_from_files(const std::map<std::uint64_t, std::uin
         std::vector<std::pair<std::string, Entry>> objects = {};
         // Copying from such a file writes at most half a byte for each byte it frees.
         bool is_mostly_dead() const { return 3 * live <= size; }
-    };
-    const auto is_disk_full = [&]() -> Result<bool> {
-        const auto used = system_.used_share(directory_);
-        if (!used) return std::unexpected(used.error());
-        return *used > 0.75;
     };
     const auto find_records = [&](std::uint64_t number) -> std::shared_ptr<const RecordFile> {
         std::lock_guard lock(mutex_);
@@ -416,6 +465,7 @@ Result<void> ObjectStore::copy_from_files(const std::map<std::uint64_t, std::uin
         }
         bool emptied = true;
         for (const auto& [name, entry] : file.objects) {
+            if (is_closing()) return result;  // the file still has objects, so it must stay
             const auto range = entry.location->range;
             // This checks the bytes, so a damaged object stays where it is.
             const auto bytes = find_records(file.number)->read(range, {0, range.size});

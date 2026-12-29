@@ -41,6 +41,8 @@ public:
     }
     // While set, reads of the files that hold saved entries fail, except of what is in memory.
     std::atomic<bool> fail_reads = false;
+    // While set, nothing can be written, as if the program had stopped at that moment.
+    std::atomic<bool> stopped = false;
     std::uint64_t log_flushes() const {
         std::lock_guard lock(mutex_);
         return log_flushes_;
@@ -65,6 +67,7 @@ public:
     rocksdb::IOStatus NewWritableFile(const std::string& name, const rocksdb::FileOptions& options,
                                       std::unique_ptr<rocksdb::FSWritableFile>* result,
                                       rocksdb::IODebugContext* debug) override {
+        if (stopped) return rocksdb::IOStatus::IOError("simulated stop");
         {
             std::lock_guard lock(mutex_);
             auto status = target()->NewWritableFile(name, options, result, debug);
@@ -140,6 +143,16 @@ private:
               name_(std::move(name)),
               id_(id) {}
 
+        rocksdb::IOStatus Append(const rocksdb::Slice& bytes, const rocksdb::IOOptions& options,
+                                 rocksdb::IODebugContext* debug) override {
+            if (system_.stopped) return rocksdb::IOStatus::IOError("simulated stop");
+            return FSWritableFileOwnerWrapper::Append(bytes, options, debug);
+        }
+        rocksdb::IOStatus Append(const rocksdb::Slice& bytes, const rocksdb::IOOptions& options,
+                                 const rocksdb::DataVerificationInfo&,
+                                 rocksdb::IODebugContext* debug) override {
+            return Append(bytes, options, debug);
+        }
         rocksdb::IOStatus Sync(const rocksdb::IOOptions& options,
                                rocksdb::IODebugContext* debug) override {
             return flush(options, debug);
