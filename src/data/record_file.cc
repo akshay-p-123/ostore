@@ -180,6 +180,17 @@ Result<std::unique_ptr<RecordFile>> RecordFile::open(std::unique_ptr<File> file)
 RecordFile::RecordFile(std::unique_ptr<File> file, std::uint64_t id, std::uint64_t size_limit)
     : file_(std::move(file), size_limit), id_(id) {}
 
+std::uint64_t RecordFile::record_size(std::size_t name_size, std::uint64_t object_size) {
+    return align(kFixedSize + name_size + kChecksumSize + object_size +
+                 block_count(object_size) * kChecksumSize);
+}
+
+Result<std::uint64_t> RecordFile::records_size() const {
+    const auto size = file_.size();
+    if (!size) return size;
+    return *size - std::min(*size, kAlignment);  // without the file's start
+}
+
 Result<Range> RecordFile::append(const Change& change, std::span<const std::byte> bytes) {
     if (change.name.size() > kMaxNameSize) {
         return std::unexpected(Error{ErrorCode::invalid, "the name is too long"});
@@ -188,8 +199,7 @@ Result<Range> RecordFile::append(const Change& change, std::span<const std::byte
         return std::unexpected(Error{ErrorCode::invalid, "a DELETE has no bytes"});
     }
     const auto header_size = kFixedSize + change.name.size() + kChecksumSize;
-    const auto padded_size =
-        align(header_size + bytes.size() + block_count(bytes.size()) * kChecksumSize);
+    const auto padded_size = record_size(change.name.size(), bytes.size());
     Bytes record;
     record.reserve(padded_size);
     append_number(record, kRecordMarker);

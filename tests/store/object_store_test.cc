@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -100,6 +101,16 @@ private:
     const std::function<void()> on_step_;
 };
 
+// Whether this thread is reclaiming space. What it reads and writes then is for copies.
+thread_local bool reclaiming = false;
+
+Result<void> reclaim_here(ObjectStore& store) {
+    reclaiming = true;
+    auto result = store.reclaim();
+    reclaiming = false;
+    return result;
+}
+
 class ObjectStoreTest : public testing::Test {
 protected:
     void SetUp() override {
@@ -108,6 +119,8 @@ protected:
         root = pattern;
         directory = root / "store";
         fs::create_directory(directory);
+        // The disk of the machine that runs the tests must not matter.
+        system.used_share = [this](const std::string&) -> Result<double> { return used_share(); };
         open();
     }
     void TearDown() override {
@@ -173,6 +186,7 @@ protected:
     }
 
     fs::path root, directory;
+    std::function<double()> used_share = [] { return 0.5; };
     ObjectStore::System system;
     std::unique_ptr<ObjectStore> store;
 };
@@ -662,9 +676,11 @@ TEST_F(WaitingFileTest, FileIsScannedIfRocksDBDidNotFinishItsTable) {
     restart_after_failure(".sst", true);
 }
 
-// The file size limit, whether space is reclaimed, and whether the newest log is lost too.
+enum class Reclaims { never, deleting, copying };
+
+// The file size limit, how space is reclaimed, and whether the newest log is lost too.
 class PowerLossTest : public ObjectStoreTest,
-                      public testing::WithParamInterface<std::tuple<std::uint64_t, bool, bool>> {
+                      public testing::WithParamInterface<std::tuple<std::uint64_t, Reclaims, bool>> {
 protected:
     // Empties the log that takes new changes. Older ones cannot be lost this way.
     void empty_newest_log() const {
@@ -679,11 +695,16 @@ protected:
 INSTANTIATE_TEST_SUITE_P(FileSizeLimits, PowerLossTest,
                          testing::Combine(testing::Values(ostore::data::DataFile::kSizeLimit,
                                                           kOneChange),
-                                          testing::Bool(), testing::Bool()));
+                                          testing::Values(Reclaims::never, Reclaims::deleting,
+                                                          Reclaims::copying),
+                                          testing::Bool()));
 
 // Lose power after every step of two opens, with a PUT, a replacement and a DELETE in each.
 TEST_P(PowerLossTest, NothingAcknowledgedIsLostAtAnyStep) {
-    const auto [size_limit, reclaims, loses_log] = GetParam();
+    const auto [size_limit, how, loses_log] = GetParam();
+    const bool reclaims = how != Reclaims::never;
+    if (how == Reclaims::copying) used_share = [] { return 0.9; };
+    int files_for_copies = 0;
     const auto faulty = std::make_shared<FaultyFileSystem>();
     const auto env = rocksdb::NewCompositeEnv(faulty);
     const auto live = root / "live";
@@ -718,8 +739,10 @@ TEST_P(PowerLossTest, NothingAcknowledgedIsLostAtAnyStep) {
     ObjectStore::System system;
     system.env = env.get();
     system.file_size_limit = size_limit;
+    system.used_share = [this](const std::string&) -> Result<double> { return used_share(); };
     system.create_file = [&](const std::string& in,
                              const std::string& name) -> Result<std::unique_ptr<File>> {
+        files_for_copies += reclaiming;
         auto file = ostore::data::create_file(in, name);
         if (!file) return file;
         {
@@ -758,19 +781,22 @@ TEST_P(PowerLossTest, NothingAcknowledgedIsLostAtAnyStep) {
             acknowledged = history.size() - 1;
         };
         if (reclaims) {
-            ASSERT_TRUE((*opened)->reclaim());  // round 2 forgets that "y" was deleted
+            ASSERT_TRUE(reclaim_here(**opened));  // round 2 forgets that "y" was deleted
         }
         ASSERT_NO_FATAL_FAILURE(change("x", filled(5000, value + 1)));
         ASSERT_NO_FATAL_FAILURE(change("y", filled(10, value + 2)));
         ASSERT_NO_FATAL_FAILURE(change("x", filled(5000, value + 3)));
         ASSERT_NO_FATAL_FAILURE(change("y", std::nullopt));
         if (reclaims) {
-            ASSERT_TRUE((*opened)->reclaim());
+            ASSERT_TRUE(reclaim_here(**opened));
         }
     }
     faulty->on_step = nullptr;
     if (reclaims) {
         EXPECT_FALSE(fs::exists(live / "1.data"));
+    }
+    if (how == Reclaims::copying && size_limit != kOneChange) {
+        EXPECT_GT(files_for_copies, 0);
     }
 
     // Each change writes and flushes a data file and a log.
@@ -848,24 +874,37 @@ private:
 // A real file whose reads can wait or fail.
 class GatedFile : public File {
 public:
-    GatedFile(std::unique_ptr<File> file, Gate& gate, const std::atomic<bool>& fails)
-        : file_(std::move(file)), gate_(gate), fails_(fails) {}
+    GatedFile(std::unique_ptr<File> file, Gate& gate, const std::atomic<bool>& fails,
+              std::function<Result<void>(std::uint64_t offset)> before_write =
+                  [](std::uint64_t) { return Result<void>(); },
+              std::function<void()> before_flush = [] {})
+        : file_(std::move(file)),
+          gate_(gate),
+          fails_(fails),
+          before_write_(std::move(before_write)),
+          before_flush_(std::move(before_flush)) {}
 
     Result<void> write_at(std::uint64_t offset, std::span<const std::byte> bytes) override {
+        if (auto allowed = before_write_(offset); !allowed) return allowed;
         return file_->write_at(offset, bytes);
     }
     Result<Bytes> read(std::uint64_t offset, std::size_t size) override {
-        gate_.pass();
+        if (!reclaiming) gate_.pass();
         if (fails_) return std::unexpected(Error{ErrorCode::io, "simulated failure"});
         return file_->read(offset, size);
     }
     Result<std::uint64_t> size() override { return file_->size(); }
-    Result<void> flush() override { return file_->flush(); }
+    Result<void> flush() override {
+        before_flush_();
+        return file_->flush();
+    }
 
 private:
     const std::unique_ptr<File> file_;
     Gate& gate_;
     const std::atomic<bool>& fails_;
+    const std::function<Result<void>(std::uint64_t offset)> before_write_;
+    const std::function<void()> before_flush_;
 };
 
 // Each start finishes the files from before it, unless they have problems, and makes a new one.
@@ -880,6 +919,30 @@ protected:
             auto file = ostore::data::open_file(in, name);
             if (!file) return file;
             return std::make_unique<GatedFile>(std::move(*file), reading, reads_fail);
+        };
+        system.create_file = [this](const std::string& in,
+                                    const std::string& name) -> Result<std::unique_ptr<File>> {
+            if (reclaiming && !can_create) return std::unexpected(Error{ErrorCode::io, "simulated"});
+            auto file = ostore::data::create_file(in, name);
+            if (!file) return file;
+            const auto before_write = [this](std::uint64_t offset) -> Result<void> {
+                // The first write only marks the start of the file.
+                if (offset == 0 || !reclaiming) return {};
+                ++copy_writes;
+                if (!can_write) return std::unexpected(Error{ErrorCode::io, "simulated failure"});
+                if (const auto act = std::exchange(during_copy, nullptr)) {
+                    reclaiming = false;
+                    act();
+                    reclaiming = true;
+                }
+                return {};
+            };
+            const auto before_flush = [this] {
+                if (!reclaiming || copy_writes == 0) return;
+                if (const auto act = std::exchange(during_copy_flush, nullptr)) act();
+            };
+            return std::make_unique<GatedFile>(std::move(*file), reading, reads_fail, before_write,
+                                               before_flush);
         };
         system.after_lookup = [this] { looked_up.pass(); };
         system.remove_file = [this](const std::string& in, const std::string& name) {
@@ -896,7 +959,7 @@ protected:
 
     void remove(const std::string& name) { ASSERT_TRUE(store->remove(name)); }
     void reclaim() {
-        const auto result = store->reclaim();
+        const auto result = reclaim_here(*store);
         ASSERT_TRUE(result) << result.error().message;
     }
     // Starts a GET for "x" and returns once it is at the gate.
@@ -904,6 +967,51 @@ protected:
         gate.close();
         getting = std::async(std::launch::async, [this] { return store->get("x"); });
         ASSERT_TRUE(gate.wait_until_reached());
+    }
+    // Saves objects of equal size, `0` to `count - 1`, and starts a new file. Equal sizes make the
+    // dead share of the file the share of its objects that are deleted.
+    static Bytes object(int i) { return filled(20000, i + 1); }
+    void put_and_finish(int first, int count) {
+        for (int i = first; i < first + count; ++i) put(std::to_string(i), object(i));
+        ASSERT_NO_FATAL_FAILURE(open());
+    }
+    void remove(int first, int count) {
+        for (int i = first; i < first + count; ++i) remove(std::to_string(i));
+    }
+    void expect_objects(int first, int count) const {
+        for (int i = first; i < first + count; ++i) {
+            const auto got = store->get(std::to_string(i));
+            ASSERT_TRUE(got) << got.error().message;
+            EXPECT_EQ(*got, object(i)) << i;
+        }
+    }
+    // The data files that hold these bytes.
+    Files files_with(const Bytes& bytes) const {
+        auto files = data_files();
+        std::erase_if(files, [&](std::uint64_t number) {
+            const auto contents = read_file(directory / (std::to_string(number) + ".data"));
+            return std::ranges::search(contents, bytes).empty();
+        });
+        return files;
+    }
+    // Reclaims space, then goes back to how things were just before the first copy was flushed.
+    // Returns the path of the file with that copy. Leaves the store closed.
+    fs::path crash_before_copy_is_flushed() {
+        // RocksDB may delete its own files at any time while the store is open.
+        store.reset();
+        const auto crashed = root / "crashed";
+        fs::copy(directory, crashed, fs::copy_options::recursive);
+        open();
+        fs::path copy;
+        during_copy_flush = [&] {
+            copy = std::to_string(data_files().back()) + ".data";
+            fs::copy_file(directory / copy, crashed / copy);
+        };
+        reclaim();
+        EXPECT_FALSE(copy.empty()) << "nothing was copied";
+        store.reset();
+        directory = crashed;
+        return directory / copy;
     }
     // Whether RocksDB has an entry for the name, also if it was deleted. Closes the store.
     bool is_remembered(const std::string& name) {
@@ -917,6 +1025,10 @@ protected:
     const std::unique_ptr<rocksdb::Env> env = rocksdb::NewCompositeEnv(faulty);
     Gate reading, looked_up;
     std::atomic<bool> reads_fail = false;
+    std::atomic<int> copy_writes = 0;
+    bool can_create = true, can_write = true;  // for copies
+    std::function<void()> during_copy;         // runs once, before a copy is written
+    std::function<void()> during_copy_flush;   // runs once, after that and before its flush
     std::function<Result<void>(const std::string&, const std::string&)> remove_file =
         ostore::data::remove_file;
     std::future<Result<std::optional<Bytes>>> getting;
@@ -956,16 +1068,16 @@ TEST_F(ReclaimTest, FileWithOnlyReplacedObjectsIsDeleted) {
 
 TEST_F(ReclaimTest, FileWithOneLiveObjectStays) {
     put("x", filled(5000, 1));
-    put("live", filled(10, 2));
+    put("live", filled(20000, 2));
     put("y", filled(10, 3));
     ASSERT_NO_FATAL_FAILURE(open());
     remove("x");
     remove("y");
     ASSERT_NO_FATAL_FAILURE(reclaim());
     EXPECT_EQ(data_files(), (Files{1, 2}));
-    EXPECT_EQ(store->get("live").value(), filled(10, 2));
+    EXPECT_EQ(store->get("live").value(), filled(20000, 2));
     ASSERT_NO_FATAL_FAILURE(open());
-    EXPECT_EQ(store->get("live").value(), filled(10, 2));
+    EXPECT_EQ(store->get("live").value(), filled(20000, 2));
 }
 
 TEST_F(ReclaimTest, FileThatTakesChangesStays) {
@@ -1194,7 +1306,11 @@ TEST_F(ReclaimTest, NothingIsDeletedIfAnEntryCannotBeRead) {
 }
 
 // Each name has one thread that changes it, so its versions have a known order.
-TEST_F(ReclaimTest, EveryGetIsRightWhileSpaceIsReclaimed) {
+class ReclaimWithThreadsTest : public ReclaimTest, public testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(Copying, ReclaimWithThreadsTest, testing::Bool());
+
+TEST_P(ReclaimWithThreadsTest, EveryGetIsRight) {
+    if (GetParam()) used_share = [] { return 0.9; };
     constexpr int kNames = 3;
     constexpr int kVersions = 60;
     struct Name {
@@ -1239,17 +1355,270 @@ TEST_F(ReclaimTest, EveryGetIsRightWhileSpaceIsReclaimed) {
     }
     others.push_back(std::async(std::launch::async, [&]() -> std::string {
         while (!done) {
-            if (const auto result = store->reclaim(); !result) return result.error().message;
+            if (const auto result = reclaim_here(*store); !result) return result.error().message;
         }
         return "";
     }));
     for (auto& writer : writers) EXPECT_EQ(writer.get(), kVersions);
     done = true;
     for (auto& other : others) EXPECT_EQ(other.get(), "");
+    if (GetParam()) {
+        EXPECT_GT(copy_writes, 0);
+    }
 
     ASSERT_NO_FATAL_FAILURE(open());
     ASSERT_NO_FATAL_FAILURE(reclaim());
     EXPECT_EQ(data_files().size(), 1u);  // the last change to every name was a DELETE
+}
+
+
+TEST_F(ReclaimTest, LiveObjectsLeaveAMostlyDeadFile) {
+    put_and_finish(0, 20);
+    remove(0, 14);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(fs::exists(data_file()));
+    for (int start = 0; start < 2; ++start) {
+        ASSERT_NO_FATAL_FAILURE(expect_objects(14, 6));
+        EXPECT_EQ(store->get("0").value(), std::nullopt);
+        ASSERT_NO_FATAL_FAILURE(open());
+    }
+}
+
+TEST_F(ReclaimTest, FileBelowTheLimitIsNotCopied) {
+    put_and_finish(0, 20);
+    remove(0, 13);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_EQ(data_files(), (Files{1, 2}));
+    EXPECT_EQ(copy_writes, 0);
+    ASSERT_NO_FATAL_FAILURE(expect_objects(13, 7));
+}
+
+TEST_F(ReclaimTest, FullDiskLowersTheLimit) {
+    used_share = [] { return 0.76; };
+    put_and_finish(0, 20);
+    remove(0, 6);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_TRUE(fs::exists(data_file()));
+    EXPECT_EQ(copy_writes, 0);
+    remove(6, 1);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(fs::exists(data_file()));
+    ASSERT_NO_FATAL_FAILURE(expect_objects(7, 13));
+}
+
+TEST_F(ReclaimTest, DeadestFilesAreCopiedUntilTheDiskHasRoom) {
+    put_and_finish(0, 20);
+    put_and_finish(20, 20);
+    put_and_finish(40, 20);
+    remove(0, 8);
+    remove(20, 12);
+    remove(40, 14);
+    used_share = [this] { return fs::exists(directory / "2.data") ? 0.76 : 0.75; };
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_TRUE(fs::exists(directory / "1.data"));
+    EXPECT_FALSE(fs::exists(directory / "2.data"));
+    EXPECT_FALSE(fs::exists(directory / "3.data"));
+    ASSERT_NO_FATAL_FAILURE(expect_objects(8, 12));
+    ASSERT_NO_FATAL_FAILURE(expect_objects(32, 8));
+    ASSERT_NO_FATAL_FAILURE(expect_objects(54, 6));
+}
+
+TEST_F(ReclaimTest, CopiesAreKeptApartFromNewObjects) {
+    put_and_finish(0, 20);
+    remove(0, 14);
+    store.reset();
+    system.file_size_limit = 50000;  // two objects, or a little more
+    ASSERT_NO_FATAL_FAILURE(open());
+    put("before", filled(9000, 101));
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    put("after", filled(9000, 102));
+    EXPECT_FALSE(fs::exists(data_file()));
+    std::set<std::uint64_t> with_copies;
+    for (int i = 14; i < 20; ++i) {
+        const auto files = files_with(object(i));
+        ASSERT_EQ(files.size(), 1u);
+        with_copies.insert(files[0]);
+    }
+    EXPECT_GE(with_copies.size(), 2u);
+    for (const auto& bytes : {filled(9000, 101), filled(9000, 102)}) {
+        const auto files = files_with(bytes);
+        ASSERT_EQ(files.size(), 1u);
+        EXPECT_FALSE(with_copies.contains(files[0]));
+    }
+    ASSERT_NO_FATAL_FAILURE(expect_objects(14, 6));
+}
+
+TEST_F(ReclaimTest, CopyCanBeCopiedAgain) {
+    put_and_finish(0, 20);
+    remove(0, 14);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    const auto first = files_with(object(19));
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_NE(first[0], 1u);
+    ASSERT_NO_FATAL_FAILURE(open());
+    remove(14, 5);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    const auto second = files_with(object(19));
+    ASSERT_EQ(second.size(), 1u);
+    EXPECT_NE(second, first);
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_NO_FATAL_FAILURE(expect_objects(19, 1));
+}
+
+TEST_F(ReclaimTest, ObjectReplacedDuringItsCopyKeepsTheNewVersion) {
+    put_and_finish(0, 20);
+    remove(0, 19);
+    during_copy = [this] { put("19", filled(30, 200)); };
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(during_copy) << "nothing was copied";
+    for (int start = 0; start < 3; ++start) {
+        EXPECT_EQ(store->get("19").value(), filled(30, 200));
+        ASSERT_NO_FATAL_FAILURE(open());
+        ASSERT_NO_FATAL_FAILURE(reclaim());
+    }
+}
+
+TEST_F(ReclaimTest, ObjectDeletedDuringItsCopyStaysDeleted) {
+    put_and_finish(0, 20);
+    remove(0, 19);
+    during_copy = [this] { remove("19"); };
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(during_copy) << "nothing was copied";
+    for (int start = 0; start < 3; ++start) {
+        EXPECT_EQ(store->get("19").value(), std::nullopt);
+        ASSERT_NO_FATAL_FAILURE(open());
+        ASSERT_NO_FATAL_FAILURE(reclaim());
+    }
+}
+
+TEST_F(ReclaimTest, GetInProgressReturnsAnObjectThatMoves) {
+    put("x", object(50));
+    put_and_finish(0, 19);
+    remove(0, 19);
+    ASSERT_NO_FATAL_FAILURE(get_until(reading));
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_EQ(files_with(object(50)).size(), 2u) << "x was not copied, or its old file is gone";
+    reading.open();
+    EXPECT_EQ(getting.get().value(), object(50));
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(fs::exists(data_file()));
+    EXPECT_EQ(store->get("x").value(), object(50));
+}
+
+TEST_F(ReclaimTest, GetFindsAnObjectThatMovedAfterTheLookup) {
+    put("x", object(50));
+    put_and_finish(0, 19);
+    remove(0, 19);
+    ASSERT_NO_FATAL_FAILURE(get_until(looked_up));
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(fs::exists(data_file()));
+    looked_up.open();
+    const auto x = getting.get();
+    ASSERT_TRUE(x) << x.error().message;
+    EXPECT_EQ(*x, object(50));
+}
+
+// The copy is in a newer file than the DELETE, and only the newer file is scanned on a restart.
+TEST_F(ReclaimTest, DeletedNameIsRememberedWhileACopyCouldBringItBack) {
+    put("x", object(50));
+    put_and_finish(0, 19);
+    remove(0, 19);
+    system.file_size_limit = kOneChange;
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    ASSERT_FALSE(fs::exists(data_file()));
+    remove("x");
+    put("a", filled(10, 1));  // the file with the DELETE is full, and gets finished
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (fs::exists(directory / "3.data") && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_NO_FATAL_FAILURE(reclaim());
+    }
+    ASSERT_FALSE(fs::exists(directory / "3.data"));
+    EXPECT_TRUE(is_remembered("x"));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(is_remembered("x"));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), std::nullopt);
+}
+
+// The file with the copy is scanned on every start, because another copy in it is damaged.
+TEST_F(ReclaimTest, DeletedNameIsRememberedWhileADamagedFileHasACopy) {
+    put_and_finish(0, 20);
+    remove(0, 18);
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    remove("19");
+    const auto with_copies = files_with(object(18));
+    ASSERT_EQ(with_copies, files_with(object(19)));
+    ASSERT_EQ(with_copies.size(), 1u);
+    store.reset();
+    ASSERT_NO_FATAL_FAILURE(damage_first_record(static_cast<int>(with_copies[0])));
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_TRUE(has_problem_in(with_copies[0]));
+    (void)reclaim_here(*store);
+    EXPECT_TRUE(is_remembered("19"));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("19").value(), std::nullopt);
+}
+
+TEST_F(ReclaimTest, InterruptedCopyIsNotReportedAsDamage) {
+    put_and_finish(0, 20);
+    remove(0, 18);
+    const auto copy = crash_before_copy_is_flushed();
+    ASSERT_FALSE(HasFailure());
+    // Only a part of the copy reached the disk.
+    ASSERT_GT(fs::file_size(copy), 2 * kAlignment);
+    fs::resize_file(copy, 2 * kAlignment + 100);
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_TRUE(store->problems().empty());
+    ASSERT_NO_FATAL_FAILURE(expect_objects(18, 2));
+}
+
+// A restart can read a copy that was never flushed, as long as the power stays on.
+TEST_F(ReclaimTest, CopyThatWasNotFlushedIsNotTrustedAfterARestart) {
+    put_and_finish(0, 20);
+    remove(0, 19);
+    const auto copy = crash_before_copy_is_flushed();
+    ASSERT_FALSE(HasFailure());
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_NO_FATAL_FAILURE(expect_objects(19, 1));
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    store.reset();
+    if (fs::exists(copy)) fs::resize_file(copy, kAlignment);  // the power fails
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_NO_FATAL_FAILURE(expect_objects(19, 1));
+}
+
+TEST_F(ReclaimTest, DamagedObjectIsNeverCopied) {
+    put_and_finish(0, 20);
+    remove(0, 18);
+    ASSERT_NO_FATAL_FAILURE(flip(data_file(), find(object(18)) + 100));
+    EXPECT_FALSE(reclaim_here(*store));
+    for (int start = 0; start < 2; ++start) {
+        EXPECT_TRUE(fs::exists(data_file()));
+        EXPECT_FALSE(store->get("18"));
+        ASSERT_NO_FATAL_FAILURE(expect_objects(19, 1));
+        ASSERT_NO_FATAL_FAILURE(open());
+    }
+}
+
+TEST_F(ReclaimTest, FailureToWriteACopyIsReportedAndTriedAgain) {
+    put_and_finish(0, 20);
+    remove(0, 14);
+    for (bool* const works : {&can_create, &can_write}) {
+        *works = false;
+        EXPECT_FALSE(reclaim_here(*store));
+        *works = true;
+        EXPECT_TRUE(fs::exists(data_file()));
+        ASSERT_NO_FATAL_FAILURE(expect_objects(14, 6));
+        put("new", filled(10, 1));
+        EXPECT_EQ(store->get("new").value(), filled(10, 1));
+    }
+    ASSERT_NO_FATAL_FAILURE(reclaim());
+    EXPECT_FALSE(fs::exists(data_file()));
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_NO_FATAL_FAILURE(expect_objects(14, 6));
 }
 
 }  // namespace

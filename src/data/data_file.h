@@ -43,6 +43,9 @@ public:
     // How many appends are waiting for a flush that another append is doing. For tests.
     [[nodiscard]] std::size_t waiting() const;
 
+    // The size of the whole file, with everything in it.
+    [[nodiscard]] Result<std::uint64_t> size() const { return file_->size(); }
+
 private:
     // Waits until a flush that starts after this call has succeeded.
     [[nodiscard]] Result<void> wait_for_flush(std::unique_lock<std::mutex>& lock);

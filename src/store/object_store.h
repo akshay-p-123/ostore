@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -56,6 +55,8 @@ public:
             open_file = data::open_file;
         std::function<data::Result<void>(const std::string& directory, const std::string& name)>
             remove_file = data::remove_file;
+        std::function<data::Result<double>(const std::string& directory)> used_share =
+            data::used_share;
         // Runs in a GET, between finding the object's location and using it.
         std::function<void()> after_lookup = [] {};
         std::uint64_t file_size_limit = data::DataFile::kSizeLimit;
@@ -81,8 +82,9 @@ public:
         std::string_view name) const;
 
     // Deletes the data files that hold no object any more, and forgets deleted names that no
-    // restart could bring back. A file that a GET is reading stays until a later call. After an
-    // error every object is still correct, and a later call tries again.
+    // restart could bring back. Also empties files that are mostly dead, by copying their objects
+    // to another file. A file that a GET is reading stays until a later call. After an error every
+    // object is still correct, and a later call tries again.
     [[nodiscard]] data::Result<void> reclaim();
 
     [[nodiscard]] const std::vector<Problem>& problems() const { return problems_; }
@@ -96,6 +98,8 @@ private:
         int changing = 0;       // changes in progress
         bool failed = false;    // a change may be in the file without being saved in RocksDB
         bool finished = false;  // marked so in RocksDB
+        // Names of objects that were copied to this file, until it is finished.
+        std::set<std::string, std::less<>> copied = {};
     };
 
     ObjectStore(std::string directory, System system);
@@ -111,6 +115,17 @@ private:
     [[nodiscard]] data::Result<DataFile> create_file(std::uint64_t highest);
     // Replaces the current file, which is full. Releases the lock while it works.
     [[nodiscard]] data::Result<void> replace_current(std::unique_lock<std::mutex>& lock);
+    // Empties and deletes files that are dead enough. `live` has the size of the live records in
+    // each file.
+    [[nodiscard]] data::Result<void> copy_from_files(
+        const std::map<std::uint64_t, std::uint64_t>& live);
+    // Copies an object to the file for copies, and saves its new location unless the object has
+    // been replaced or deleted. `entry` is what the object's entry was before.
+    [[nodiscard]] data::Result<void> move_object(const std::string& name,
+                                                 const metadata::Entry& entry,
+                                                 std::span<const std::byte> bytes);
+    // Makes the file for copies.
+    [[nodiscard]] data::Result<void> create_file_for_copies(std::unique_lock<std::mutex>& lock);
     // Deletes a data file that holds no object, unless a GET is using it.
     [[nodiscard]] data::Result<void> delete_file(std::uint64_t number);
     // Forgets these deleted names, except those that have changed since they were read.
@@ -123,14 +138,17 @@ private:
     const System system_;
     std::unique_ptr<metadata::MetadataStore> metadata_;
     std::vector<Problem> problems_;
-    // The lowest number of a file that could not be scanned, but may be on a later start.
-    std::uint64_t first_unscanned_ = std::numeric_limits<std::uint64_t>::max();
+    // A file with problems may hold copies of any object. It is scanned again on the next start, so
+    // no deleted name can be forgotten.
+    bool unknown_copies_ = false;
+    std::mutex reclaiming_;  // held during a call to `reclaim`
 
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::map<std::uint64_t, DataFile> files_;    // without those being deleted
     DataFile* current_ = nullptr;                // takes new changes
-    bool replacing_ = false;                     // a new current file is being made
+    DataFile* copies_ = nullptr;                 // takes copies. Made when it is needed
+    bool replacing_ = false;                     // a new file is being made
     std::vector<DataFile*> full_;                // not yet marked as finished
     std::set<std::string, std::less<>> locked_;  // names with a change in progress
     bool closing_ = false;

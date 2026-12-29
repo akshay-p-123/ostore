@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -102,6 +103,12 @@ Result<void> remove_file(const std::string& directory, const std::string& name) 
         return io_error("delete " + name);
     }
     return {};
+}
+
+Result<double> used_share(const std::string& directory) {
+    struct statvfs disk {};
+    if (::statvfs(directory.c_str(), &disk) != 0) return io_error("statvfs " + directory);
+    return 1 - static_cast<double>(disk.f_bavail) / static_cast<double>(disk.f_blocks);
 }
 
 Result<void> create_directory(const std::string& parent, const std::string& name) {

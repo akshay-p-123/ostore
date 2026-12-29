@@ -50,6 +50,12 @@ public:
     // from a successful append. `part` is relative to the object's start and must be inside it.
     [[nodiscard]] Result<std::vector<std::byte>> read(Range object, Range part) const;
 
+    // How much of the file the record of such an object takes up.
+    [[nodiscard]] static std::uint64_t record_size(std::size_t name_size,
+                                                   std::uint64_t object_size);
+    // The size of all records in the file, also of damaged and unfinished ones.
+    [[nodiscard]] Result<std::uint64_t> records_size() const;
+
 private:
     RecordFile(std::unique_ptr<File> file, std::uint64_t id, std::uint64_t size_limit);
 
