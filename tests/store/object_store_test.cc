@@ -16,6 +16,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "../data/simulated_file.h"
 #include "../metadata/faulty_file_system.h"
 #include "metadata/metadata_store.h"
 
@@ -1602,6 +1604,26 @@ TEST_F(ReclaimTest, InterruptedCopyIsNotReportedAsDamage) {
 }
 
 // A restart can read a copy that was never flushed, as long as the power stays on.
+TEST_F(ReclaimTest, RestoredObjectThatIsDeletedStaysDeletedWithoutItsOriginal) {
+    put("x", object(50));
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    system.file_size_limit = kOneChange;
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_EQ(files_with(object(50)), (Files{1, 2}));  // the original and its copy
+    remove("x");
+    put("a", filled(10, 1));  // the file with the DELETE is full, and gets finished
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (fs::exists(directory / "3.data") && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_NO_FATAL_FAILURE(reclaim());
+    }
+    ASSERT_FALSE(fs::exists(data_file()));
+    ASSERT_FALSE(fs::exists(directory / "3.data"));
+    ASSERT_EQ(files_with(object(50)), Files{2});  // only the copy could bring it back
+    EXPECT_TRUE(is_remembered("x"));
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), std::nullopt);
+}
+
 TEST_F(ReclaimTest, CopyThatWasNotFlushedIsNotTrustedAfterARestart) {
     put_and_finish(0, 20);
     remove(0, 19);
@@ -1957,6 +1979,201 @@ TEST_F(UnflushedPutTest, NothingIsRestoredFromAFileThatCannotBeFlushed) {
     can_flush = true;
     ASSERT_NO_FATAL_FAILURE(open());
     EXPECT_EQ(store->get("x").value(), filled(5000, 1));
+}
+
+// Every data file is on its own simulated disk. The disks outlive the store, as the memory of the
+// machine does when only the program stops.
+class RestoreTest : public ObjectStoreTest {
+protected:
+    void SetUp() override {
+        system.create_file = [this](const std::string& in,
+                                    const std::string& name) -> Result<std::unique_ptr<File>> {
+            // The store finds its files by listing the directory.
+            if (auto made = ostore::data::create_file(in, name); !made) return made;
+            auto& disk = disks[name] = std::make_unique<SimulatedDisk>();
+            return std::make_unique<FileWithSteps>(*disk, *this);
+        };
+        system.open_file = [this](const std::string&,
+                                  const std::string& name) -> Result<std::unique_ptr<File>> {
+            return std::make_unique<SimulatedFile>(*disks.at(name));
+        };
+        ASSERT_NO_FATAL_FAILURE(ObjectStoreTest::SetUp());
+    }
+
+    enum class Fault { io_error, power_loss };
+
+    // Starts again with an empty store.
+    void start_over() {
+        store.reset();
+        disks.clear();
+        directory = root / ("store" + std::to_string(++stores));
+        fs::create_directory(directory);
+        open();
+    }
+    // An acknowledged version, then one whose flush failed. The program stops after that.
+    void put_with_failed_flush() {
+        put("x", first);
+        auto& disk = *disks.at("1.data");
+        disk.fail_flush(disk.flushes_started() + 1);
+        ASSERT_FALSE(store->put("x", second));
+        store.reset();
+    }
+    // An acknowledged object whose location is lost. The program stops after that.
+    void put_and_lose_location() {
+        put("x", first);
+        empty_log();
+    }
+    // Opens the store, with a fault at this step of writing new files. Returns whether it opened.
+    bool open_with_fault(Fault kind, int step) {
+        fault = kind;
+        steps_left = step;
+        auto opened = ObjectStore::open(directory, system);
+        const bool succeeded = opened.has_value();
+        if (succeeded) opened->reset();
+        reached = steps_left < 0;
+        steps_left = kNoFault;
+        return succeeded;
+    }
+    void lose_power() {
+        store.reset();
+        faulty->stopped = false;
+        for (auto& [name, disk] : disks) disk = std::make_unique<SimulatedDisk>(disk->durable());
+    }
+    // Whether RocksDB points to bytes of "x" that a power failure would leave, or to nothing.
+    // The store must be closed.
+    bool points_to_durable_bytes() {
+        const auto metadata = MetadataStore::open(directory / "metadata", false);
+        if (!metadata) return false;
+        const auto entry = (*metadata)->get("x").value();
+        if (!entry || !entry->location) return true;
+        const auto [file, range] = *entry->location;
+        const auto bytes = disks.at(std::to_string(file) + ".data")->durable();
+        if (range.offset + range.size > bytes.size()) return false;
+        const auto at = bytes.begin() + static_cast<std::ptrdiff_t>(range.offset);
+        const Bytes object(at, at + static_cast<std::ptrdiff_t>(range.size));
+        return object == first || object == second;
+    }
+
+    const Bytes first = filled(5000, 1), second = filled(5000, 2);
+    std::map<std::string, std::unique_ptr<SimulatedDisk>> disks;
+    bool reached = false;  // whether the last fault happened
+
+private:
+    // Before each write and flush, and after each flush, is a step at which a fault can happen.
+    class FileWithSteps : public SimulatedFile {
+    public:
+        FileWithSteps(SimulatedDisk& disk, RestoreTest& test) : SimulatedFile(disk), test_(test) {}
+        Result<void> write_at(std::uint64_t offset, std::span<const std::byte> bytes) override {
+            if (auto ready = test_.step(); !ready) return ready;
+            return SimulatedFile::write_at(offset, bytes);
+        }
+        Result<void> flush() override {
+            if (auto ready = test_.step(); !ready) return ready;
+            if (auto flushed = SimulatedFile::flush(); !flushed) return flushed;
+            // The bytes are safe, but the program may never learn it.
+            return test_.step();
+        }
+
+    private:
+        RestoreTest& test_;
+    };
+
+    static constexpr int kNoFault = std::numeric_limits<int>::max();
+
+    Result<void> step() {
+        if (steps_left == kNoFault) return {};
+        if (steps_left < 0 && fault == Fault::io_error) return {};  // it happens only once
+        if (steps_left >= 0 && --steps_left >= 0) return {};
+        if (fault == Fault::power_loss) faulty->stopped = true;
+        return std::unexpected(Error{ErrorCode::io, "simulated failure"});
+    }
+
+    Fault fault = Fault::io_error;
+    int steps_left = kNoFault;
+    int stores = 0;
+};
+
+TEST_F(RestoreTest, ObjectWhoseFlushFailedSurvivesPowerLossOnceItIsReturned) {
+    ASSERT_NO_FATAL_FAILURE(put_with_failed_flush());
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), second);
+    lose_power();
+    ASSERT_NO_FATAL_FAILURE(open());
+    const auto after = store->get("x");
+    ASSERT_TRUE(after) << after.error().message;
+    EXPECT_EQ(*after, second);
+}
+
+TEST_F(RestoreTest, ObjectWithALostLocationIsCopiedAndItsOriginalStays) {
+    ASSERT_NO_FATAL_FAILURE(put_and_lose_location());
+    const auto original = disks.at("1.data")->durable();
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), first);
+    store.reset();
+    EXPECT_EQ(disks.at("1.data")->durable(), original);
+    const auto copies = std::ranges::count_if(disks, [&](const auto& disk) {
+        const auto bytes = disk.second->durable();
+        return disk.first != "1.data" && !std::ranges::search(bytes, first).empty();
+    });
+    EXPECT_EQ(copies, 1);
+}
+
+TEST_F(RestoreTest, PowerLossAtAnyStepOfACopyLosesNothingAcknowledged) {
+    for (const bool failed_flush : {false, true}) {
+        reached = true;
+        for (int step = 0; reached; ++step) {
+            SCOPED_TRACE((failed_flush ? "failed flush, step " : "lost location, step ") +
+                         std::to_string(step));
+            ASSERT_LT(step, 100);
+            ASSERT_NO_FATAL_FAILURE(start_over());
+            if (failed_flush) {
+                ASSERT_NO_FATAL_FAILURE(put_with_failed_flush());
+            } else {
+                ASSERT_NO_FATAL_FAILURE(put_and_lose_location());
+            }
+            open_with_fault(Fault::power_loss, step);
+            lose_power();
+            ASSERT_NO_FATAL_FAILURE(open());
+            const auto got = store->get("x");
+            ASSERT_TRUE(got) << got.error().message;
+            // The second version was never acknowledged, so either is right.
+            EXPECT_TRUE(*got == first || (failed_flush && *got == second));
+        }
+    }
+}
+
+TEST_F(RestoreTest, FailedCopyStopsTheStoreFromOpeningUntilTheDiskWorks) {
+    reached = true;
+    for (int step = 0; reached; ++step) {
+        SCOPED_TRACE("step " + std::to_string(step));
+        ASSERT_LT(step, 100);
+        ASSERT_NO_FATAL_FAILURE(start_over());
+        ASSERT_NO_FATAL_FAILURE(put_with_failed_flush());
+        const bool opened = open_with_fault(Fault::io_error, step);
+        EXPECT_EQ(opened, !reached);
+        EXPECT_TRUE(points_to_durable_bytes());
+        ASSERT_NO_FATAL_FAILURE(open());
+        EXPECT_EQ(store->get("x").value(), second);
+        lose_power();
+        ASSERT_NO_FATAL_FAILURE(open());
+        const auto after = store->get("x");
+        ASSERT_TRUE(after) << after.error().message;
+        EXPECT_EQ(*after, second);
+    }
+}
+
+TEST_F(RestoreTest, NothingIsCopiedWithoutNeed) {
+    put("deleted", first);
+    put("kept", second);
+    const auto size = fs::file_size(log());
+    ASSERT_TRUE(store->remove("deleted"));
+    crash();
+    ASSERT_GT(fs::file_size(log()), size);
+    fs::resize_file(log(), size);
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("deleted").value(), std::nullopt);
+    EXPECT_EQ(store->get("kept").value(), second);
+    EXPECT_EQ(data_files().size(), 2U);  // the old file, and the one for new changes
 }
 
 }  // namespace

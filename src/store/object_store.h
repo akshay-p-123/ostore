@@ -120,6 +120,10 @@ private:
     // Saves the locations and deletions that RocksDB lost, and collects problems.
     [[nodiscard]] data::Result<void> restore(
         const std::map<std::uint64_t, data::ScanResult>& scans);
+    // Copies an object that a scan found to the file for copies, and saves the location of the copy.
+    // Only for use before other threads can use the store.
+    [[nodiscard]] data::Result<void> restore_object(const std::string& name,
+                                                    const metadata::Entry& entry);
     // Makes the file that takes new changes. Its number will be higher than `highest`.
     [[nodiscard]] data::Result<DataFile> create_file(std::uint64_t highest);
     // Replaces the current file, which is full. Releases the lock while it works.

@@ -193,7 +193,10 @@ Result<void> ObjectStore::restore(const std::map<std::uint64_t, data::ScanResult
             (!(*saved)->location || files_.contains((*saved)->location->file))) {
             continue;
         }
-        if (auto restored = metadata_->save(name, entry); !restored) return restored;
+        // RocksDB holds all there is to know about a deletion, so only an object needs a copy.
+        const auto restored = entry.location ? restore_object(std::string(name), entry)
+                                             : metadata_->save(name, entry);
+        if (!restored) return restored;
     }
 
     for (const auto& [file, scan] : scans) {
@@ -219,6 +222,30 @@ Result<void> ObjectStore::restore(const std::map<std::uint64_t, data::ScanResult
         }
     }
     return {};
+}
+
+Result<void> ObjectStore::restore_object(const std::string& name, const Entry& entry) {
+    // The bytes may be only in memory. If a flush of them failed before the program stopped, Linux
+    // no longer tries to save them, and a later flush reports success without doing so. Only bytes
+    // that this run has written and flushed itself are certain to be on the disk.
+    const auto& [file, range] = *entry.location;
+    const auto bytes = files_.at(file).records->read(range, {0, range.size});
+    if (!bytes) return std::unexpected(bytes.error());
+    while (true) {
+        if (copies_ == nullptr) {
+            auto made = create_file(files_.rbegin()->first);
+            if (!made) return std::unexpected(made.error());
+            const auto number = made->number;
+            copies_ = &files_.emplace(number, std::move(*made)).first->second;
+        }
+        copies_->copied.insert(name);
+        // The copy keeps its number, because it is not a new change.
+        const auto copy = copies_->records->append({entry.change, name}, *bytes);
+        if (copy) return metadata_->save(name, {entry.change, Location{copies_->number, *copy}});
+        if (copy.error().code != ErrorCode::full) return std::unexpected(copy.error());
+        full_.push_back(copies_);
+        copies_ = nullptr;
+    }
 }
 
 Result<void> ObjectStore::put(std::string_view name, std::span<const std::byte> bytes) {
