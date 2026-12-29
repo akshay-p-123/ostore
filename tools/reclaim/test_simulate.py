@@ -66,6 +66,23 @@ class DiskSize(unittest.TestCase):
         self.assertLess(high["copied_per_written"], low["copied_per_written"])
         self.assertGreater(high["dead_mean"], low["dead_mean"])
 
+    def test_nothing_is_reclaimed_until_the_disk_is_full_enough(self):
+        # One day of objects needs 1 TiB, and the files of 28 days need 28 TiB.
+        parts = mix((1, 1))
+        never = run(parts, trigger=2 / 3, seed=1, disk_tib=40, start_at=0.75)
+        self.assertAlmostEqual(never["full_max"], 28 / 40, delta=0.01)
+        # On 10 TiB, a pass is due at 7.5 TiB. It leaves 1 TiB, so the next is 6.5 days later. The
+        # last one is on day 27.
+        late = run(parts, trigger=2 / 3, seed=1, disk_tib=10, start_at=0.75)
+        self.assertAlmostEqual(late["full_max"], 0.75, delta=0.01)
+        self.assertEqual(late["copied_per_written"], 0)
+
+    def test_long_measurement_covers_whole_cycles_of_filling_and_cleaning(self):
+        # The disk fills from the 1 TiB that is live to 7.5 of 10 TiB, again and again.
+        parts = mix((1, 1))
+        result = run(parts, 2 / 3, seed=1, disk_tib=10, start_at=0.75, days=84, measured_days=56)
+        self.assertAlmostEqual(result["full_mean"], (0.1 + 0.75) / 2, delta=0.03)
+
     def test_too_small_disk_runs_out(self):
         self.assertTrue(run(HALF, trigger=2 / 3, seed=1, disk_tib=3.5)["ran_out"])
 

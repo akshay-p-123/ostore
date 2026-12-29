@@ -8,6 +8,8 @@ deadest first, into files of their own.
     python3 tools/reclaim/simulate.py OUTPUT.csv            # everything
     python3 tools/reclaim/simulate.py --trial OUTPUT.csv    # one seed, without the disk sizes
     python3 tools/reclaim/simulate.py --minimums OUTPUT.csv # two minimums for a full disk
+    python3 tools/reclaim/simulate.py --starts OUTPUT.csv   # every hour, or only on a full disk
+    python3 tools/reclaim/simulate.py --roomy OUTPUT.csv    # the same with more room, for longer
 
 Simplifications: a file holds only whole objects, all of them count as written when the file is
 full, and the file being filled is not counted.
@@ -52,9 +54,20 @@ class DataFile:
         return 1 - self.live / self.size
 
 
-def run(parts, trigger, seed, disk_tib=None, full_trigger=FULL_TRIGGER):
+def run(
+    parts,
+    trigger,
+    seed,
+    disk_tib=None,
+    full_trigger=FULL_TRIGGER,
+    start_at=0,
+    days=DAYS,
+    measured_days=MEASURED_DAYS,
+):
     """Simulate one workload. `parts` lists (share of the bytes, seconds kept). `trigger` is the
-    dead share that starts a copy, or None for never. `full_trigger` replaces it on a full disk."""
+    dead share that starts a copy, or None for never. `full_trigger` replaces it on a full disk.
+    A pass runs only while more than `start_at` of the disk is used. Only the last `measured_days`
+    of the `days` count in the results."""
     rng = random.Random(seed)
     weights = list(itertools.accumulate(share for share, _ in parts))
     kept = [seconds for _, seconds in parts]
@@ -64,15 +77,15 @@ def run(parts, trigger, seed, disk_tib=None, full_trigger=FULL_TRIGGER):
     copies = collections.Counter()  # the file that copies go to, until it is full
     used = written = copied = 0
     written_files = 0
-    dead_shares, live_sizes, fullest = [], [], 0
+    dead_shares, live_sizes, fullness, fullest = [], [], [], 0
 
     def note_use(objects):
         nonlocal fullest
         if disk and measuring:
             fullest = max(fullest, objects / disk)
 
-    for now in range(HOUR, DAYS * DAY + 1, HOUR):
-        measuring = now > (DAYS - MEASURED_DAYS) * DAY
+    for now in range(HOUR, days * DAY + 1, HOUR):
+        measuring = now > (days - measured_days) * DAY
         while (written_files + 1) * FILE_SECONDS <= now:
             written_files += 1
             chosen = rng.choices(kept, cum_weights=weights, k=PER_FILE)
@@ -88,6 +101,13 @@ def run(parts, trigger, seed, disk_tib=None, full_trigger=FULL_TRIGGER):
         live = sum(file.live for file in files)
         live += sum(count for expiry, count in copies.items() if expiry > now)
         before = 1 - live / used
+
+        if disk and used <= start_at * disk:
+            if measuring:
+                dead_shares.append((before, before))
+                live_sizes.append(live)
+                fullness.append(used / disk)
+            continue
 
         used -= sum(file.size for file in files if not file.live)
         files = [file for file in files if file.live]
@@ -120,12 +140,14 @@ def run(parts, trigger, seed, disk_tib=None, full_trigger=FULL_TRIGGER):
         if measuring:
             dead_shares.append((before, 1 - live / used))
             live_sizes.append(live)
+            fullness.append(used / disk if disk else 0)
 
     return {
         "dead_mean": sum(map(sum, dead_shares)) / (2 * len(dead_shares)),
         "dead_max": max(map(max, dead_shares)),
         "copied_per_written": copied / written,
         "live_mean_tib": sum(live_sizes) / len(live_sizes) * OBJECT_MIB / MIB_PER_TIB,
+        "full_mean": sum(fullness) / len(fullness),
         "full_max": fullest,
         "ran_out": fullest > 1,
     }
@@ -144,17 +166,19 @@ WORKLOADS = {
 }
 TRIGGERS = {"never": None, "50%": 0.5, "2/3": 2 / 3, "75%": 0.75}
 LIVE_SHARES = (0.5, 0.65, 0.8)  # of the disk
+ROOMY_LIVE_SHARES = (0.2, 0.35)
+ROOMY_DAYS = (84, 56)  # simulated and measured: a roomy disk takes days to fill and be cleaned
 SEEDS = range(1, 6)
 
 
 def run_named(case):
-    workload, trigger, live_share, seed, minimum = case
+    workload, trigger, live_share, seed, minimum, start_at, *length = case
     parts = WORKLOADS[workload]
     live_tib = TIB_PER_DAY * sum(share * kept / DAY for share, kept in parts)
     disk_tib = live_tib / live_share if live_share else None
-    result = run(parts, TRIGGERS[trigger], seed, disk_tib, minimum)
+    result = run(parts, TRIGGERS[trigger], seed, disk_tib, minimum, start_at, *length)
     names = {"workload": workload, "trigger": trigger, "live_share": live_share or "", "seed": seed}
-    names["minimum"] = round(minimum, 3)
+    names |= {"minimum": round(minimum, 3), "start_at": start_at}
     return names | result
 
 
@@ -163,11 +187,21 @@ def main():
     seeds = SEEDS[:1] if mode == "--trial" else SEEDS
     limited = [(w, "2/3", share, s) for w in WORKLOADS for share in LIVE_SHARES for s in seeds]
     if mode == "--minimums":
-        cases = [(*c, m) for c in limited if c[0] in ("W3", "W4", "W5") for m in (0.2, 1 / 3)]
+        cases = [(*c, m, 0) for c in limited if c[0] in ("W3", "W4", "W5") for m in (0.2, 1 / 3)]
+    elif mode == "--starts":
+        cases = [(*c, 1 / 3, at) for c in limited if c[0] in ("W3", "W4", "W5") for at in (0, 0.75)]
+    elif mode == "--roomy":
+        cases = [
+            (w, "2/3", share, s, 1 / 3, at, *ROOMY_DAYS)
+            for w in ("W3", "W4", "W5")
+            for share in ROOMY_LIVE_SHARES
+            for s in seeds
+            for at in (0, 0.75)
+        ]
     else:
-        cases = [(w, t, None, s, FULL_TRIGGER) for w in WORKLOADS for t in TRIGGERS for s in seeds]
+        cases = [(w, t, None, s, FULL_TRIGGER, 0) for w in WORKLOADS for t in TRIGGERS for s in seeds]
         if mode != "--trial":
-            cases += [(*c, FULL_TRIGGER) for c in limited]
+            cases += [(*c, FULL_TRIGGER, 0) for c in limited]
     started = time.monotonic()
     with open(output, "x", newline="") as file, multiprocessing.Pool(8) as pool:
         rows = pool.map(run_named, cases, chunksize=1)
