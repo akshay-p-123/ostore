@@ -2,6 +2,7 @@
 
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
+#include <rocksdb/write_batch.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -53,7 +54,8 @@ std::optional<Entry> decode(std::string_view bytes) {
 }
 
 // The first byte of a key says what it is for, so that no object name can be taken for another.
-std::string object_key(std::string_view name) { return std::string("o").append(name); }
+constexpr char kObjectKey = 'o';
+std::string object_key(std::string_view name) { return std::string(1, kObjectKey).append(name); }
 std::string finished_key(std::uint64_t file) { return "f" + std::to_string(file); }
 constexpr auto kLastFileKey = "l";  // the entry has the number of the last file as its change
 
@@ -142,6 +144,32 @@ Result<std::optional<Entry>> MetadataStore::get(std::string_view name) const {
     const auto entry = decode(bytes);
     if (!entry) return unknown_format();
     return entry;
+}
+
+Result<void> MetadataStore::for_each(
+    const std::function<void(std::string_view, const Entry&)>& use) const {
+    rocksdb::ReadOptions options;
+    options.fill_cache = false;  // reading everything would push out what GETs use
+    const std::unique_ptr<rocksdb::Iterator> at(db_->NewIterator(options));
+    for (at->Seek(object_key("")); at->Valid() && at->key()[0] == kObjectKey; at->Next()) {
+        const auto entry = decode(at->value().ToStringView());
+        if (!entry) return unknown_format();
+        use(at->key().ToStringView().substr(1), *entry);
+    }
+    // The loop also ends if an entry cannot be read.
+    if (!at->status().ok()) return to_error(at->status());
+    return {};
+}
+
+Result<void> MetadataStore::forget(const std::vector<std::string>& names) {
+    if (auto accepting = check_accepting(); !accepting) return accepting;
+    rocksdb::WriteBatch batch;
+    for (const auto& name : names) {
+        if (const auto status = batch.Delete(object_key(name)); !status.ok()) {
+            return to_error(status);
+        }
+    }
+    return finish(db_->Write(durable(), &batch));
 }
 
 Result<void> MetadataStore::save_outside_log() {

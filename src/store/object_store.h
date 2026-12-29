@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "data/data_file.h"
@@ -49,6 +51,13 @@ public:
         std::function<data::Result<std::unique_ptr<data::File>>(const std::string& directory,
                                                                 const std::string& name)>
             create_file = data::create_file;
+        std::function<data::Result<std::unique_ptr<data::File>>(const std::string& directory,
+                                                                const std::string& name)>
+            open_file = data::open_file;
+        std::function<data::Result<void>(const std::string& directory, const std::string& name)>
+            remove_file = data::remove_file;
+        // Runs in a GET, between finding the object's location and using it.
+        std::function<void()> after_lookup = [] {};
         std::uint64_t file_size_limit = data::DataFile::kSizeLimit;
     };
 
@@ -71,16 +80,22 @@ public:
     [[nodiscard]] data::Result<std::optional<std::vector<std::byte>>> get(
         std::string_view name) const;
 
+    // Deletes the data files that hold no object any more, and forgets deleted names that no
+    // restart could bring back. A file that a GET is reading stays until a later call. After an
+    // error every object is still correct, and a later call tries again.
+    [[nodiscard]] data::Result<void> reclaim();
+
     [[nodiscard]] const std::vector<Problem>& problems() const { return problems_; }
 
 private:
-    // The members after `records` are protected by `mutex_`.
+    // The members from `records` on are protected by `mutex_`, but not the file it points to.
     struct DataFile {
         std::uint64_t number;
-        std::unique_ptr<data::RecordFile> records;
+        std::shared_ptr<data::RecordFile> records;  // shared with every GET that uses the file
         std::uint64_t last_change;
-        int changing = 0;     // changes in progress
-        bool failed = false;  // a change may be in the file without being saved in RocksDB
+        int changing = 0;       // changes in progress
+        bool failed = false;    // a change may be in the file without being saved in RocksDB
+        bool finished = false;  // marked so in RocksDB
     };
 
     ObjectStore(std::string directory, System system);
@@ -96,6 +111,11 @@ private:
     [[nodiscard]] data::Result<DataFile> create_file(std::uint64_t highest);
     // Replaces the current file, which is full. Releases the lock while it works.
     [[nodiscard]] data::Result<void> replace_current(std::unique_lock<std::mutex>& lock);
+    // Deletes a data file that holds no object, unless a GET is using it.
+    [[nodiscard]] data::Result<void> delete_file(std::uint64_t number);
+    // Forgets these deleted names, except those that have changed since they were read.
+    [[nodiscard]] data::Result<void> forget(
+        std::span<const std::pair<std::string, metadata::Entry>> deleted);
     // Marks full files as finished, until the store closes.
     void finish_files();
 
@@ -103,10 +123,12 @@ private:
     const System system_;
     std::unique_ptr<metadata::MetadataStore> metadata_;
     std::vector<Problem> problems_;
+    // The lowest number of a file that could not be scanned, but may be on a later start.
+    std::uint64_t first_unscanned_ = std::numeric_limits<std::uint64_t>::max();
 
     mutable std::mutex mutex_;
     std::condition_variable changed_;
-    std::map<std::uint64_t, DataFile> files_;    // none is ever removed
+    std::map<std::uint64_t, DataFile> files_;    // without those being deleted
     DataFile* current_ = nullptr;                // takes new changes
     bool replacing_ = false;                     // a new current file is being made
     std::vector<DataFile*> full_;                // not yet marked as finished

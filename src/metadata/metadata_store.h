@@ -2,10 +2,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "data/data_file.h"
 #include "data/error.h"
@@ -66,6 +68,14 @@ public:
 
     // Returns nothing if the name was never saved. Works even if changes are refused.
     [[nodiscard]] data::Result<std::optional<Entry>> get(std::string_view name) const;
+
+    // Calls `use` for every entry, in order of name, as they were when the call started. Changes
+    // can continue meanwhile. After an error, some entries were not seen.
+    [[nodiscard]] data::Result<void> for_each(
+        const std::function<void(std::string_view name, const Entry& entry)>& use) const;
+
+    // Removes the entries of these names, all or none. Returns and fails like `save`.
+    [[nodiscard]] data::Result<void> forget(const std::vector<std::string>& names);
 
     // Once this returns, losing the log no longer loses the changes saved before the call.
     // An error also makes the store refuse all later changes until a restart.

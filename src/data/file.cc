@@ -97,6 +97,13 @@ Result<std::unique_ptr<File>> open_file(const std::string& directory, const std:
     return std::make_unique<LinuxFile>(std::move(fd));
 }
 
+Result<void> remove_file(const std::string& directory, const std::string& name) {
+    if (::unlink((directory + "/" + name).c_str()) != 0 && errno != ENOENT) {
+        return io_error("delete " + name);
+    }
+    return {};
+}
+
 Result<void> create_directory(const std::string& parent, const std::string& name) {
     Descriptor fd(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.get() < 0) return io_error("open directory " + parent);

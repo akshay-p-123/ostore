@@ -42,6 +42,9 @@ public:
 [[nodiscard]] Result<std::unique_ptr<File>> open_file(const std::string& directory,
                                                       const std::string& name);
 
+// Deletes a file. A power failure can bring it back. Succeeds if it is already gone.
+[[nodiscard]] Result<void> remove_file(const std::string& directory, const std::string& name);
+
 // Makes a directory inside `parent` if it is not there. A power failure cannot remove it once
 // this returns.
 [[nodiscard]] Result<void> create_directory(const std::string& parent, const std::string& name);
