@@ -98,7 +98,10 @@ Result<std::unique_ptr<ObjectStore>> ObjectStore::open(const std::string& direct
         if (!size) return std::unexpected(size.error());
         const auto finished = store->metadata_->is_finished(number);
         if (!finished) return std::unexpected(finished.error());
-        auto scan = *finished ? data::ScanResult() : data::scan(**file);
+        // The scan can read bytes that were written before the program stopped, but never flushed.
+        // Flush them first: a saved location must point to bytes that survive a power failure.
+        auto scan = *finished ? data::ScanResult()
+                              : (*file)->flush().and_then([&] { return data::scan(**file); });
         auto opened = RecordFile::open(std::move(*file));
         if (!scan || !opened) {
             // Its objects cannot be checked, so a GET for one of them returns an error.

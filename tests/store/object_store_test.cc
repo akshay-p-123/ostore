@@ -877,7 +877,7 @@ public:
     GatedFile(std::unique_ptr<File> file, Gate& gate, const std::atomic<bool>& fails,
               std::function<Result<void>(std::uint64_t offset)> before_write =
                   [](std::uint64_t) { return Result<void>(); },
-              std::function<void()> before_flush = [] {})
+              std::function<Result<void>()> before_flush = [] { return Result<void>(); })
         : file_(std::move(file)),
           gate_(gate),
           fails_(fails),
@@ -895,7 +895,7 @@ public:
     }
     Result<std::uint64_t> size() override { return file_->size(); }
     Result<void> flush() override {
-        before_flush_();
+        if (auto allowed = before_flush_(); !allowed) return allowed;
         return file_->flush();
     }
 
@@ -904,7 +904,7 @@ private:
     Gate& gate_;
     const std::atomic<bool>& fails_;
     const std::function<Result<void>(std::uint64_t offset)> before_write_;
-    const std::function<void()> before_flush_;
+    const std::function<Result<void>()> before_flush_;
 };
 
 // Each start finishes the files from before it, unless they have problems, and makes a new one.
@@ -937,9 +937,10 @@ protected:
                 }
                 return {};
             };
-            const auto before_flush = [this] {
-                if (!reclaiming || copy_writes == 0) return;
+            const auto before_flush = [this]() -> Result<void> {
+                if (!reclaiming || copy_writes == 0) return {};
                 if (const auto act = std::exchange(during_copy_flush, nullptr)) act();
+                return {};
             };
             return std::make_unique<GatedFile>(std::move(*file), reading, reads_fail, before_write,
                                                before_flush);
@@ -1619,6 +1620,71 @@ TEST_F(ReclaimTest, FailureToWriteACopyIsReportedAndTriedAgain) {
     EXPECT_FALSE(fs::exists(data_file()));
     ASSERT_NO_FATAL_FAILURE(open());
     ASSERT_NO_FATAL_FAILURE(expect_objects(14, 6));
+}
+
+// The program stops after it has written a second version of "x", but before that is flushed or
+// acknowledged. A restart can read such bytes as long as the power stays on.
+class UnflushedPutTest : public ReclaimTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(ReclaimTest::SetUp());
+        put("x", filled(5000, 1));
+        store.reset();
+        const auto crashed = root / "crashed";
+        fs::copy(directory, crashed, fs::copy_options::recursive);
+        ASSERT_NO_FATAL_FAILURE(open());
+        put("x", filled(5000, 2));
+        store.reset();
+        fs::copy_file(directory / "2.data", crashed / "2.data");
+        directory = crashed;
+
+        system.open_file = [this](const std::string& in,
+                                  const std::string& name) -> Result<std::unique_ptr<File>> {
+            auto file = ostore::data::open_file(in, name);
+            if (!file) return file;
+            const auto before_flush = [this, name]() -> Result<void> {
+                if (name == "2.data" && !can_flush) {
+                    return std::unexpected(Error{ErrorCode::io, "simulated failure"});
+                }
+                flushed.insert(name);
+                return {};
+            };
+            return std::make_unique<GatedFile>(
+                std::move(*file), reading, reads_fail,
+                [](std::uint64_t) { return Result<void>(); }, before_flush);
+        };
+    }
+    void lose_power() {
+        store.reset();
+        if (!flushed.contains("2.data")) fs::resize_file(directory / "2.data", kAlignment);
+    }
+
+    bool can_flush = true;          // the file with the second version
+    std::set<std::string> flushed;  // files flushed since the program stopped
+};
+
+TEST_F(UnflushedPutTest, RestoredObjectSurvivesPowerLoss) {
+    ASSERT_NO_FATAL_FAILURE(open());
+    const auto before = store->get("x");
+    ASSERT_TRUE(before) << before.error().message;
+    EXPECT_TRUE(*before == filled(5000, 1) || *before == filled(5000, 2));
+    lose_power();
+    ASSERT_NO_FATAL_FAILURE(open());
+    const auto after = store->get("x");
+    ASSERT_TRUE(after) << after.error().message;
+    EXPECT_EQ(*after, *before);
+}
+
+TEST_F(UnflushedPutTest, NothingIsRestoredFromAFileThatCannotBeFlushed) {
+    can_flush = false;
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_FALSE(has_problem_in(1));
+    EXPECT_TRUE(has_problem_in(2));
+    EXPECT_EQ(store->get("x").value(), filled(5000, 1));
+    lose_power();
+    can_flush = true;
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(store->get("x").value(), filled(5000, 1));
 }
 
 }  // namespace
