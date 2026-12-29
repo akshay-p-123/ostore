@@ -1,0 +1,303 @@
+#include "http/server.h"
+
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <charconv>
+#include <exception>
+#include <expected>
+#include <optional>
+#include <set>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace ostore::http {
+namespace {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace protocol = boost::beast::http;
+using asio::ip::tcp;
+using boost::system::error_code;
+using data::ErrorCode;
+using protocol::status;
+using Parser = protocol::request_parser<protocol::vector_body<unsigned char>>;
+
+constexpr std::size_t kReadSize = 65536;
+
+// Reports errors in this variable instead of throwing them.
+auto redirect(error_code& error) { return asio::redirect_error(asio::use_awaitable, error); }
+
+// The object's name, or the status to refuse the request with.
+std::expected<std::string, status> name_of(std::string_view target) {
+    // What follows the "?" can ask for something else than the object.
+    if (target.contains('?')) return std::unexpected(status::not_implemented);
+    if (target.size() < 2 || target.front() != '/') return std::unexpected(status::bad_request);
+    std::string name;
+    for (std::size_t i = 1; i < target.size(); ++i) {
+        if (target[i] != '%') {
+            name.push_back(target[i]);
+            continue;
+        }
+        const auto digits = target.substr(i + 1, 2);
+        unsigned char byte = 0;
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, byte, 16);
+        if (digits.size() != 2 || parsed.ec != std::errc() || parsed.ptr != end) {
+            return std::unexpected(status::bad_request);
+        }
+        name.push_back(static_cast<char>(byte));
+        i += 2;
+    }
+    return name;
+}
+
+status status_for(const data::Error& error) {
+    return error.code == ErrorCode::invalid ? status::bad_request : status::internal_server_error;
+}
+
+// A part of the memory for request bodies, until it is destroyed.
+class Reservation {
+public:
+    Reservation(std::uint64_t& used, std::uint64_t size) : used_(used), size_(size) { used_ += size_; }
+    ~Reservation() { used_ -= size_; }
+    Reservation(const Reservation&) = delete;
+    Reservation& operator=(const Reservation&) = delete;
+
+private:
+    std::uint64_t& used_;
+    std::uint64_t size_;
+};
+
+struct Connection {
+    explicit Connection(tcp::socket socket) : stream(std::move(socket)) {}
+    beast::tcp_stream stream;
+    beast::flat_buffer buffer;  // received, but not parsed yet
+    bool answering = false;     // a whole request has arrived, and its response is not sent yet
+};
+
+enum class Received { complete, malformed, disconnected };
+
+struct Reply {
+    status code;
+    std::vector<std::byte> body = {};
+};
+
+}  // namespace
+
+// One thread runs every connection, so what they share needs no lock. Anything that waits for the
+// store runs on the workers instead.
+class Server::Impl {
+public:
+    Impl(store::ObjectStore& store, const Options& options)
+        : store_(store), options_(options), workers_(options.workers) {
+        const tcp::endpoint endpoint(asio::ip::make_address(options.address), options.port);
+        acceptor_.open(endpoint.protocol());
+        acceptor_.set_option(tcp::acceptor::reuse_address(true));
+        acceptor_.bind(endpoint);
+        acceptor_.listen();
+        port_ = acceptor_.local_endpoint().port();
+        asio::co_spawn(events_, accept(), asio::detached);
+        thread_ = std::thread([this] { events_.run(); });
+    }
+    ~Impl() {
+        asio::post(events_, [this] {
+            stopping_ = true;
+            acceptor_.close();
+            for (auto* connection : connections_) {
+                if (!connection->answering) connection->stream.cancel();
+            }
+        });
+        thread_.join();  // returns once every connection has ended
+        workers_.join();
+    }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    std::uint16_t port() const { return port_; }
+
+private:
+    asio::awaitable<void> accept() {
+        while (!stopping_) {
+            error_code error;
+            auto socket = co_await acceptor_.async_accept(redirect(error));
+            if (stopping_) co_return;
+            if (!error) {
+                asio::co_spawn(events_, serve(std::move(socket)), asio::detached);
+                continue;
+            }
+            // For example, too many open files. Trying again at once would use a whole core.
+            asio::steady_timer pause(events_, std::chrono::milliseconds(100));
+            co_await pause.async_wait(redirect(error));
+        }
+    }
+
+    asio::awaitable<void> serve(tcp::socket socket) {
+        Connection connection(std::move(socket));
+        connections_.insert(&connection);
+        // Also runs if something throws, for example because there is no memory left.
+        const auto forget = [this](Connection* ended) { connections_.erase(ended); };
+        const std::unique_ptr<Connection, decltype(forget)> registered(&connection, forget);
+        error_code ignored;
+        connection.stream.socket().set_option(tcp::no_delay(true), ignored);
+        while (co_await serve_one(connection)) {
+        }
+    }
+
+    // Returns whether the connection can take another request.
+    asio::awaitable<bool> serve_one(Connection& connection) {
+        Parser parser;
+        parser.body_limit(boost::none);  // limited by the memory for all bodies instead
+        const auto reply = co_await answer(connection, parser);
+        if (!reply) co_return false;
+        connection.answering = true;
+        const bool all_read = parser.is_done();
+        const bool keep = all_read && parser.keep_alive() && !stopping_;
+        const bool sent = co_await send(connection, *reply, keep);
+        connection.answering = false;
+        if (sent && !all_read) co_await discard_rest(connection);
+        co_return sent && keep && !stopping_;
+    }
+
+    // Returns nothing if the client is gone.
+    asio::awaitable<std::optional<Reply>> answer(Connection& connection, Parser& parser) {
+        const auto head = co_await receive(connection, parser, [&] { return parser.is_header_done(); });
+        if (head == Received::disconnected) co_return std::nullopt;
+        if (head == Received::malformed) co_return Reply{status::bad_request};
+
+        const auto& request = parser.get();
+        const auto name = name_of(request.target());
+        if (!name) co_return Reply{name.error()};
+        if (request.method() == protocol::verb::get) {
+            connection.answering = true;
+            connection.stream.expires_never();
+            auto object = co_await on_worker([&] { return store_.get(*name); }); //like in typescript
+            if (!object) co_return Reply{status_for(object.error())};
+            if (!*object) co_return Reply{status::not_found};
+            co_return Reply{status::ok, std::move(**object)};
+        }
+        if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
+        // The body would be the object in another form, not the object itself.
+        if (request.count(protocol::field::content_encoding) > 0) {
+            co_return Reply{status::not_implemented};
+        }
+        const auto size = parser.content_length();
+        if (!size) co_return Reply{status::length_required};
+        if (*size > options_.body_memory) co_return Reply{status::bad_request};
+        if (*size > options_.body_memory - body_memory_used_) {
+            co_return Reply{status::service_unavailable};
+        }
+        const Reservation reservation(body_memory_used_, *size);
+        parser.eager(true);
+        const auto body = co_await receive(connection, parser, [&] { return parser.is_done(); });
+        if (body == Received::disconnected) co_return std::nullopt;
+        if (body == Received::malformed) co_return Reply{status::bad_request};
+
+        connection.answering = true;
+        connection.stream.expires_never();
+        const auto saved = co_await on_worker(
+            [&] { return store_.put(*name, std::as_bytes(std::span(request.body()))); });
+        parser.get().body() = {};  // free it before its reservation ends
+        co_return Reply{saved ? status::ok : status_for(saved.error())};
+    }
+
+    asio::awaitable<Received> receive(Connection& connection, Parser& parser, auto is_complete) {
+        while (!is_complete()) {
+            error_code error = protocol::error::need_more;
+            if (connection.buffer.size() > 0) {
+                connection.buffer.consume(parser.put(connection.buffer.data(), error));
+            }
+            if (!error) continue;
+            if (error != protocol::error::need_more) co_return Received::malformed;
+            if (stopping_) co_return Received::disconnected;
+            // Set again for every piece, so that it limits silence and not the whole request.
+            connection.stream.expires_after(options_.idle_limit);
+            const auto got = co_await connection.stream.async_read_some(
+                connection.buffer.prepare(kReadSize), redirect(error));
+            if (error) co_return Received::disconnected;
+            connection.buffer.commit(got);
+        }
+        co_return Received::complete;
+    }
+
+    asio::awaitable<bool> send(Connection& connection, const Reply& reply, bool keep_alive) {
+        using Body = protocol::span_body<const char>;
+        protocol::response<Body> response(reply.code, 11);
+        response.body() = {reinterpret_cast<const char*>(reply.body.data()), reply.body.size()};
+        response.keep_alive(keep_alive);
+        response.prepare_payload();
+        protocol::response_serializer<Body> serializer(response);
+        connection.stream.expires_after(options_.idle_limit);
+        while (!serializer.is_done()) {
+            error_code error;
+            co_await protocol::async_write_some(connection.stream, serializer, redirect(error));
+            if (error) co_return false;
+            // While stopping, a slow client may not hold up the server for longer than the limit.
+            if (!stopping_) connection.stream.expires_after(options_.idle_limit);
+        }
+        co_return true;
+    }
+
+    // Closing a connection that still has unread bytes can destroy the response on its way to the
+    // client. So this waits until the client closes it, but not for longer than the limit.
+    asio::awaitable<void> discard_rest(Connection& connection) {
+        error_code error;
+        connection.stream.socket().shutdown(tcp::socket::shutdown_send, error);
+        connection.stream.expires_after(options_.idle_limit);
+        while (!error && !stopping_) {
+            connection.buffer.clear();
+            co_await connection.stream.async_read_some(connection.buffer.prepare(kReadSize),
+                                                       redirect(error));
+        }
+    }
+
+    // Runs this on a worker, while the event loop goes on with other connections. The caller is
+    // paused until it is done, even if the client leaves, so it may use the caller's variables.
+    template <typename Work>
+    asio::awaitable<std::invoke_result_t<Work>> on_worker(Work work) {
+        using Value = std::invoke_result_t<Work>;
+        co_return co_await asio::co_spawn( //puts job in worker queue
+            workers_, [&work]() -> asio::awaitable<Value> { co_return work(); }, //free worker does the task (co_awaited)
+            asio::use_awaitable); //co_return gives the result to answer
+    }
+
+    store::ObjectStore& store_;
+    const Options options_;
+    std::uint16_t port_ = 0;
+    asio::thread_pool workers_;
+    asio::io_context events_{1};
+    tcp::acceptor acceptor_{events_};
+    // Only used by the thread that runs the connections.
+    std::set<Connection*> connections_;
+    std::uint64_t body_memory_used_ = 0;
+    bool stopping_ = false;
+    std::thread thread_;
+};
+
+Server::Server(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Server::~Server() = default;
+std::uint16_t Server::port() const { return impl_->port(); }
+
+data::Result<std::unique_ptr<Server>> Server::start(store::ObjectStore& store,
+                                                    const Options& options) {
+    try {
+        return std::unique_ptr<Server>(new Server(std::make_unique<Impl>(store, options)));
+    } catch (const std::exception& error) {
+        return std::unexpected(data::Error{ErrorCode::io, std::string("start: ") + error.what()});
+    }
+}
+
+}  // namespace ostore::http

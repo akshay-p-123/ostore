@@ -43,6 +43,17 @@ target_include_directories(store PUBLIC src)
 target_compile_options(store PRIVATE -Wall -Wextra -Wconversion -Werror)
 target_link_libraries(store PUBLIC data metadata)
 
+# Boost's headers are installed by tools/dev/Dockerfile.
+add_library(http src/http/server.cc)
+target_include_directories(http PUBLIC src)
+target_compile_options(http PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(http PUBLIC store)
+if(OSTORE_SANITIZE STREQUAL "thread")
+  # The data race checker does not understand memory fences. Without Asio's fences it still checks
+  # everything, and would report any code that needs them.
+  target_compile_definitions(http PRIVATE BOOST_ASIO_DISABLE_FENCED_BLOCK)
+endif()
+
 # Our own LSM tree. The store does not use it: it is kept to compare with RocksDB.
 add_library(lsm
   bench/lsm/file.cc
@@ -71,6 +82,11 @@ add_executable(store_test tests/store/object_store_test.cc)
 target_compile_options(store_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(store_test PRIVATE store ${ROCKSDB} GTest::gtest_main)
 gtest_discover_tests(store_test)
+
+add_executable(http_test tests/http/server_test.cc)
+target_compile_options(http_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(http_test PRIVATE http GTest::gtest_main)
+gtest_discover_tests(http_test)
 
 add_executable(lsm_test
   tests/lsm/manifest_test.cc
