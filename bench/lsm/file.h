@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "metadata/error.h"
+#include "lsm/error.h"
 
 namespace ostore {
 

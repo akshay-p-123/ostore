@@ -1,4 +1,4 @@
-#include "metadata/sorted_file.h"
+#include "lsm/sorted_file.h"
 
 #include <gtest/gtest.h>
 

@@ -1,12 +1,12 @@
-#include "metadata/manifest.h"
+#include "lsm/manifest.h"
 
 #include <algorithm>
 #include <span>
 #include <string>
 #include <string_view>
 
-#include "metadata/bytes.h"
-#include "metadata/log.h"
+#include "lsm/bytes.h"
+#include "lsm/log.h"
 
 namespace ostore {
 namespace {

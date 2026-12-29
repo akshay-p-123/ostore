@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Experiment 002 run 8: alternate a trickle and a burst on one partition, so that a small object is
+# Alternate a trickle and a burst on one partition, so that a small object is
 # followed by one too large to merge with it in memory (over 32 MiB together). That is when
 # AutoMQ's compaction code uses a server-side copy.
 # usage: load-compaction.sh TOPIC

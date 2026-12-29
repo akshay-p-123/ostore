@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # All tests, once checking memory errors and undefined behavior, once checking data races.
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # The data race checker cannot start if the kernel randomizes addresses more than this.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: tools/dev/test.sh
+
+  # Built but not run: timings on a shared machine mean little.
+  benchmark-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: |
+          tools/dev/run.sh bash -c '
+            cmake -S /work -B /build/bench -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOSTORE_BENCH=ON &&
+            cmake --build /build/bench --target metadata_bench'

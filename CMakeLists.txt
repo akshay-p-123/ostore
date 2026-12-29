@@ -13,33 +13,76 @@ if(OSTORE_SANITIZE)
   add_link_options(-fsanitize=${OSTORE_SANITIZE})
 endif()
 
+set(ROCKSDB rocksdb)
+if(OSTORE_SANITIZE STREQUAL "thread")
+  # Built for the data race checker by tools/dev/Dockerfile.
+  set(ROCKSDB /opt/rocksdb-tsan/librocksdb.so)
+endif()
+
 # Installed by tools/dev/Dockerfile.
 set(INSTALL_GTEST OFF)
 add_subdirectory(/usr/src/googletest googletest EXCLUDE_FROM_ALL)
 
+add_library(data
+  src/data/data_file.cc
+  src/data/file.cc
+  src/data/record_file.cc)
+target_include_directories(data PUBLIC src)
+target_compile_options(data PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(data PUBLIC Threads::Threads PRIVATE xxhash)
+
+# RocksDB is installed by tools/dev/Dockerfile.
 add_library(metadata
-  src/metadata/file.cc
-  src/metadata/log.cc
-  src/metadata/manifest.cc
-  src/metadata/metadata_store.cc
-  src/metadata/sorted_file.cc)
+  src/metadata/metadata_store.cc)
 target_include_directories(metadata PUBLIC src)
 target_compile_options(metadata PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(metadata PUBLIC data PRIVATE ${ROCKSDB})
+
+add_library(store src/store/object_store.cc)
+target_include_directories(store PUBLIC src)
+target_compile_options(store PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(store PUBLIC data metadata)
+
+# Our own LSM tree. The store does not use it: it is kept to compare with RocksDB.
+add_library(lsm
+  bench/lsm/file.cc
+  bench/lsm/log.cc
+  bench/lsm/manifest.cc
+  bench/lsm/metadata_store.cc
+  bench/lsm/sorted_file.cc)
+target_include_directories(lsm PUBLIC bench)
+target_compile_options(lsm PRIVATE -Wall -Wextra -Wconversion -Werror)
 
 enable_testing()
 include(GoogleTest)
-add_executable(metadata_test
-  tests/metadata/manifest_test.cc
-  tests/metadata/metadata_store_test.cc
-  tests/metadata/sorted_file_test.cc)
+add_executable(data_test
+  tests/data/data_file_test.cc
+  tests/data/record_file_test.cc)
+target_compile_options(data_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(data_test PRIVATE data GTest::gtest_main)
+gtest_discover_tests(data_test)
+
+add_executable(metadata_test tests/metadata/metadata_store_test.cc)
 target_compile_options(metadata_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(metadata_test PRIVATE metadata GTest::gtest_main Threads::Threads)
+target_link_libraries(metadata_test PRIVATE metadata ${ROCKSDB} GTest::gtest_main)
 gtest_discover_tests(metadata_test)
 
-# Benchmarks. They need RocksDB, which the store itself does not use.
+add_executable(store_test tests/store/object_store_test.cc)
+target_compile_options(store_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(store_test PRIVATE store ${ROCKSDB} GTest::gtest_main)
+gtest_discover_tests(store_test)
+
+add_executable(lsm_test
+  tests/lsm/manifest_test.cc
+  tests/lsm/metadata_store_test.cc
+  tests/lsm/sorted_file_test.cc)
+target_compile_options(lsm_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(lsm_test PRIVATE lsm GTest::gtest_main Threads::Threads)
+gtest_discover_tests(lsm_test)
+
 option(OSTORE_BENCH "Build the benchmarks" OFF)
 if(OSTORE_BENCH)
   add_executable(metadata_bench bench/metadata_bench.cc)
   target_compile_options(metadata_bench PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(metadata_bench PRIVATE metadata rocksdb Threads::Threads)
+  target_link_libraries(metadata_bench PRIVATE lsm rocksdb Threads::Threads)
 endif()

@@ -1,10 +1,10 @@
-#include "metadata/sorted_file.h"
+#include "lsm/sorted_file.h"
 
 #include <algorithm>
 #include <span>
 #include <utility>
 
-#include "metadata/bytes.h"
+#include "lsm/bytes.h"
 
 namespace ostore {
 namespace {

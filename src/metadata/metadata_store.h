@@ -1,128 +1,83 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
-#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <utility>
-#include <vector>
 
-#include "metadata/error.h"
-#include "metadata/file.h"
-#include "metadata/log.h"
-#include "metadata/manifest.h"
-#include "metadata/sorted_file.h"
+#include "data/data_file.h"
+#include "data/error.h"
 
-namespace ostore {
+namespace rocksdb {
+class DB;
+class Env;
+class Status;
+}  // namespace rocksdb
 
-// Neighbors in the list of sorted files.
-struct MergeRange {
-    std::size_t first;
-    std::size_t count;
+namespace ostore::metadata {
 
-    bool operator==(const MergeRange&) const = default;
+// Where an object's bytes are on this node.
+struct Location {
+    std::uint64_t file;  // the number of the data file
+    data::Range range;
+
+    bool operator==(const Location&) const = default;
 };
 
-// Chooses which sorted files to merge, given their sizes, oldest first. Returns nothing if no
-// merge is worth it yet.
-//
-// It starts at the newest file and adds older ones while each is at most 1.25 times the size of
-// all those added before it. Four files are enough for a merge. Otherwise it starts again one
-// file older. Files of similar size are merged this way, so a big file is not rewritten for a
-// few small ones.
-[[nodiscard]] std::optional<MergeRange> pick_merge(std::span<const std::uint64_t> sizes);
+// The last change to a name. A deleted name keeps its entry, so that it cannot be mistaken for
+// one whose location was lost.
+struct Entry {
+    std::uint64_t change;              // a higher number is a later change
+    std::optional<Location> location;  // nothing if the object was deleted
 
-// A sorted map from names to values that survives crashes. Safe to use from several threads.
-//
-// Its directory holds logs (log-1, log-2, ...), sorted files (1.sst, 2.sst, ...) and a manifest
-// that says which of them count.
-//
-// Changes go to the last log and to the memtable. When the logs behind the memtable reach a size
-// limit, a background thread starts a new log, writes the memtable to a sorted file and deletes
-// the old logs. A second background thread merges sorted files, so that reads have fewer to check.
+    bool operator==(const Entry&) const = default;
+};
+
+// Finds objects by name. A location is here only if its object is complete, so saving it is the
+// moment a PUT takes effect. Several threads may use it at the same time.
 class MetadataStore {
 public:
-    static constexpr std::size_t kDefaultLogLimit = 4 << 20;
+    // Opens the store in this directory. If there is none, makes a new one if `create` is set and
+    // refuses otherwise. Refuses if saved changes are damaged or an older log is missing. The
+    // newest log may be missing or end early, which can lose acknowledged changes: the caller
+    // must restore them from the data files.
+    // Tests pass an `env` that can fail. It must outlive the store.
+    [[nodiscard]] static data::Result<std::unique_ptr<MetadataStore>> open(
+        const std::string& directory, bool create, rocksdb::Env* env = nullptr);
+    ~MetadataStore();
 
-    // Opens the store in a directory, or creates one if the directory has no store files.
-    // Drops an unfinished last record in the newest log, and deletes files left over from a
-    // crash. If anything else is damaged or missing, it fails and changes nothing.
-    [[nodiscard]] static Result<std::unique_ptr<MetadataStore>> open(
-        std::shared_ptr<Directory> directory, std::size_t log_limit = kDefaultLogLimit);
+    // Returns a number for a new data file, higher than `highest` and than every number returned
+    // before, even if the log is lost.
+    [[nodiscard]] data::Result<std::uint64_t> next_file(std::uint64_t highest);
 
-    // Success means the change survives a crash. After an error it may or may not be there
-    // following a restart. After any failure to write, here or in the background, all later
-    // changes fail with read_only. May wait while the background thread starts a new log.
-    [[nodiscard]] Result<void> put(std::string name, std::string value);
-    [[nodiscard]] Result<void> remove(std::string name);
+    // A finished file takes no more changes, and none of its locations is only in the log. It
+    // need not be scanned again.
+    [[nodiscard]] data::Result<void> mark_finished(std::uint64_t file);
+    [[nodiscard]] data::Result<bool> is_finished(std::uint64_t file) const;
 
-    // Both show only changes that are on permanent storage. They fail if a sorted file cannot
-    // be read, rather than leave something out.
-    [[nodiscard]] Result<std::optional<std::string>> get(std::string_view name) const;
-    [[nodiscard]] Result<std::vector<std::pair<std::string, std::string>>> list(
-        std::string_view prefix) const;
+    // Replaces the entry of the name, which must not be empty. The bytes at its location must already be on permanent storage.
+    // Does not compare change numbers: of two overlapping calls, the one saved last wins.
+    //
+    // Returns once the change is on permanent storage. After an error the change may still
+    // appear after a restart, and all later changes are refused until then.
+    [[nodiscard]] data::Result<void> save(std::string_view name, const Entry& entry);
+
+    // Returns nothing if the name was never saved. Works even if changes are refused.
+    [[nodiscard]] data::Result<std::optional<Entry>> get(std::string_view name) const;
+
+    // Once this returns, losing the log no longer loses the changes saved before the call.
+    // An error also makes the store refuse all later changes until a restart.
+    [[nodiscard]] data::Result<void> save_outside_log();
 
 private:
-    struct Log {
-        std::unique_ptr<File> file;
-        std::uint32_t id;
-    };
+    explicit MetadataStore(std::unique_ptr<rocksdb::DB> db);
+    [[nodiscard]] data::Result<void> check_accepting() const;
+    [[nodiscard]] data::Result<void> finish(const rocksdb::Status& status);
 
-    MetadataStore(std::shared_ptr<Directory> directory, std::size_t log_limit, Manifest manifest)
-        : directory_(std::move(directory)), log_limit_(log_limit), manifest_(std::move(manifest)) {}
-
-    [[nodiscard]] static Result<Log> create_log(Directory& directory, std::uint64_t number);
-    [[nodiscard]] static Result<Manifest> create_store(Directory& directory);
-
-    [[nodiscard]] Result<void> commit(Change change);
-
-    // The two background threads.
-    void run_switches(std::stop_token stop);
-    void run_merges(std::stop_token stop);
-
-    [[nodiscard]] Result<void> switch_log();
-    // `files` are the ones in the range, and `range` is their place in the list.
-    [[nodiscard]] Result<void> merge(MergeRange range,
-                                     std::span<const std::shared_ptr<const SortedFile>> files);
-
-    // Makes a change to the manifest permanent.
-    [[nodiscard]] Result<void> update_manifest(const std::function<void(Manifest&)>& change);
-    // Refuses changes from now on. The caller holds mutex_.
-    void fail(const Error& error);
-
-    const std::shared_ptr<Directory> directory_;  // keeps other processes out
-    const std::size_t log_limit_;
-    std::atomic<std::uint64_t> next_sorted_file_ = 1;  // each number is used once
-
-    // Held while the manifest is written, which is slow. Never held together with mutex_, so
-    // changes and reads do not wait for it.
-    std::mutex manifest_mutex_;
-    Manifest manifest_;  // only the thread that switches logs changes the log numbers
-
-    mutable std::mutex mutex_;  // guards everything below, except the threads
-    std::condition_variable_any changed_;  // log_bytes_, failed_ or sorted_files_ changed
-    Log log_;
-    std::size_t log_bytes_ = 0;    // size of the logs that hold the memtable's changes
-    std::optional<Error> failed_;  // why changes are refused
-
-    //memtable
-    Entries entries_;
-    std::shared_ptr<const Entries> frozen_;  // an older memtable being written to a sorted file
-    // Oldest first, as in the manifest. One thread only adds at the end and the other only
-    // replaces a range, so a file's position stays valid while it is being merged.
-    std::vector<std::shared_ptr<const SortedFile>> sorted_files_;
-
-    // Last, so that they stop before the rest is destroyed.
-    std::jthread switcher_;
-    std::jthread merger_;
+    const std::unique_ptr<rocksdb::DB> db_;
+    std::atomic<bool> failed_ = false;  // a change has failed. Never cleared
 };
 
-}  // namespace ostore
+}  // namespace ostore::metadata

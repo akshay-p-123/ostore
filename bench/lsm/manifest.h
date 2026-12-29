@@ -4,8 +4,8 @@
 #include <optional>
 #include <vector>
 
-#include "metadata/error.h"
-#include "metadata/file.h"
+#include "lsm/error.h"
+#include "lsm/file.h"
 
 namespace ostore {
 
