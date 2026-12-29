@@ -1,0 +1,30 @@
+name: Development image
+description: >
+  Loads the Linux image that tools/dev/run.sh uses. Building it compiles RocksDB, which takes longer
+  than the tests, so it is built only when its Dockerfile changes.
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: /tmp/dev-image.tar
+        key: dev-image-${{ runner.arch }}-${{ hashFiles('tools/dev/Dockerfile') }}
+    - if: steps.cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: docker load --input /tmp/dev-image.tar
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        docker build --tag ostore-dev tools/dev
+        docker save --output /tmp/dev-image.tar ostore-dev
+    # Saved now and not at the end, so that a test that fails does not lose it.
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: /tmp/dev-image.tar
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+    - shell: bash
+      run: |
+        rm /tmp/dev-image.tar
+        echo OSTORE_IMAGE_READY=1 >> "$GITHUB_ENV"

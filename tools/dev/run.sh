@@ -6,7 +6,9 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 export PATH=$PATH:/Applications/Docker.app/Contents/Resources/bin
-docker build --quiet --tag ostore-dev "$ROOT/tools/dev" >/dev/null
+# CI loads a finished image instead, and sets this.
+[ -n "${OSTORE_IMAGE_READY:-}" ] ||
+  docker build --quiet --tag ostore-dev "$ROOT/tools/dev" >/dev/null
 tty=(); [ -t 0 ] && [ -t 1 ] && tty=(--tty)
 [ $# -gt 0 ] || set -- bash
 exec docker run --rm --init --interactive ${tty[@]+"${tty[@]}"} \
