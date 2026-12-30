@@ -13,15 +13,21 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # All tests, once checking memory errors and undefined behavior, once checking data races.
+  # All tests, once checking memory errors and undefined behavior, once checking data races. Each on
+  # its own machine, because these have only two processors.
   tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [address, thread]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/dev-image
       # The data race checker cannot start if the kernel randomizes addresses more than this.
       - run: sudo sysctl vm.mmap_rnd_bits=28
-      - run: tools/dev/test.sh
+      - run: tools/dev/test.sh ${{ matrix.check }}
 
   # Built but not run: timings on a shared machine mean little.
   benchmark-build:
@@ -29,6 +35,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/dev-image
       - run: |
           tools/dev/run.sh bash -c '
             cmake -S /work -B /build/bench -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOSTORE_BENCH=ON &&
