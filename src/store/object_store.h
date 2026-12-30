@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "data/data_file.h"
@@ -40,7 +42,8 @@ struct Problem {
     std::optional<std::string> name;  // if it could be read
 };
 
-// The objects on one node. Several threads may use it at the same time.
+// The objects on one node. Several threads may use it at the same time. While the disk is more than
+// 75% full, the store reclaims space by itself.
 class ObjectStore {
 public:
     // Tests replace these with versions that can fail.
@@ -49,7 +52,18 @@ public:
         std::function<data::Result<std::unique_ptr<data::File>>(const std::string& directory,
                                                                 const std::string& name)>
             create_file = data::create_file;
+        std::function<data::Result<std::unique_ptr<data::File>>(const std::string& directory,
+                                                                const std::string& name)>
+            open_file = data::open_file;
+        std::function<data::Result<void>(const std::string& directory, const std::string& name)>
+            remove_file = data::remove_file;
+        std::function<data::Result<double>(const std::string& directory)> used_share =
+            data::used_share;
+        // Runs in a GET, between finding the object's location and using it.
+        std::function<void()> after_lookup = [] {};
         std::uint64_t file_size_limit = data::DataFile::kSizeLimit;
+        // How often the store checks whether the disk is full enough to reclaim space.
+        std::chrono::milliseconds check_interval = std::chrono::minutes(1);
     };
 
     // Opens the store in this directory, or makes a new one if the directory is empty. Restores
@@ -60,6 +74,8 @@ public:
         const std::string& directory) {
         return open(directory, System{});
     }
+    // Stops reclaiming space after the current object. Finishes the data files, so that the next
+    // start does not scan them.
     ~ObjectStore();
 
     // Both return once the change is on permanent storage. After an error, the change may still
@@ -71,16 +87,28 @@ public:
     [[nodiscard]] data::Result<std::optional<std::vector<std::byte>>> get(
         std::string_view name) const;
 
+    // Deletes the data files that hold no object any more, and forgets deleted names that no
+    // restart could bring back. Also empties files that are mostly dead, by copying their objects
+    // to another file. A file that a GET is reading stays until a later call. After an error every
+    // object is still correct, and a later call tries again.
+    [[nodiscard]] data::Result<void> reclaim();
+
+    // Why the store could not reclaim space by itself, until it succeeds.
+    [[nodiscard]] std::optional<data::Error> reclaim_error() const;
+
     [[nodiscard]] const std::vector<Problem>& problems() const { return problems_; }
 
 private:
-    // The members after `records` are protected by `mutex_`.
+    // The members from `records` on are protected by `mutex_`, but not the file it points to.
     struct DataFile {
         std::uint64_t number;
-        std::unique_ptr<data::RecordFile> records;
+        std::shared_ptr<data::RecordFile> records;  // shared with every GET that uses the file
         std::uint64_t last_change;
-        int changing = 0;     // changes in progress
-        bool failed = false;  // a change may be in the file without being saved in RocksDB
+        int changing = 0;       // changes in progress
+        bool failed = false;    // a change may be in the file without being saved in RocksDB
+        bool finished = false;  // marked so in RocksDB
+        // Names of objects that were copied to this file, until it is finished.
+        std::set<std::string, std::less<>> copied = {};
     };
 
     ObjectStore(std::string directory, System system);
@@ -92,27 +120,59 @@ private:
     // Saves the locations and deletions that RocksDB lost, and collects problems.
     [[nodiscard]] data::Result<void> restore(
         const std::map<std::uint64_t, data::ScanResult>& scans);
+    // Copies an object that a scan found to the file for copies, and saves the location of the copy.
+    // Only for use before other threads can use the store.
+    [[nodiscard]] data::Result<void> restore_object(const std::string& name,
+                                                    const metadata::Entry& entry);
     // Makes the file that takes new changes. Its number will be higher than `highest`.
     [[nodiscard]] data::Result<DataFile> create_file(std::uint64_t highest);
     // Replaces the current file, which is full. Releases the lock while it works.
     [[nodiscard]] data::Result<void> replace_current(std::unique_lock<std::mutex>& lock);
-    // Marks full files as finished, until the store closes.
+    // Empties and deletes files that are dead enough, until the store closes. `live` has the size
+    // of the live records in each file.
+    [[nodiscard]] data::Result<void> copy_from_files(
+        const std::map<std::uint64_t, std::uint64_t>& live);
+    // Copies an object to the file for copies, and saves its new location unless the object has
+    // been replaced or deleted. `entry` is what the object's entry was before.
+    [[nodiscard]] data::Result<void> move_object(const std::string& name,
+                                                 const metadata::Entry& entry,
+                                                 std::span<const std::byte> bytes);
+    // Makes the file for copies.
+    [[nodiscard]] data::Result<void> create_file_for_copies(std::unique_lock<std::mutex>& lock);
+    // Deletes a data file that holds no object, unless a GET is using it.
+    [[nodiscard]] data::Result<void> delete_file(std::uint64_t number);
+    // Forgets these deleted names, except those that have changed since they were read.
+    [[nodiscard]] data::Result<void> forget(
+        std::span<const std::pair<std::string, metadata::Entry>> deleted);
+    // Marks full files as finished, until there will be no more of them.
     void finish_files();
+    // Calls `reclaim` while the disk is full, until the store closes.
+    void reclaim_when_full();
+    [[nodiscard]] data::Result<bool> is_disk_full() const;
+    [[nodiscard]] bool is_closing() const;
 
     const std::string directory_;
     const System system_;
     std::unique_ptr<metadata::MetadataStore> metadata_;
     std::vector<Problem> problems_;
+    // A file with problems may hold copies of any object. It is scanned again on the next start, so
+    // no deleted name can be forgotten.
+    bool unknown_copies_ = false;
+    std::mutex reclaiming_;  // held during a call to `reclaim`
 
     mutable std::mutex mutex_;
     std::condition_variable changed_;
-    std::map<std::uint64_t, DataFile> files_;    // none is ever removed
+    std::map<std::uint64_t, DataFile> files_;    // without those being deleted
     DataFile* current_ = nullptr;                // takes new changes
-    bool replacing_ = false;                     // a new current file is being made
+    DataFile* copies_ = nullptr;                 // takes copies. Made when it is needed
+    bool replacing_ = false;                     // a new file is being made
     std::vector<DataFile*> full_;                // not yet marked as finished
     std::set<std::string, std::less<>> locked_;  // names with a change in progress
+    std::optional<data::Error> reclaim_error_;
     bool closing_ = false;
-    std::thread finisher_;
+    std::condition_variable closing_changed_;  // apart, so that changes do not wake `reclaimer_`
+    bool all_full_ = false;                    // no file will be added to `full_`
+    std::thread finisher_, reclaimer_;
 };
 
 }  // namespace ostore::store

@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <system_error>
 #include <utility>
@@ -46,6 +48,7 @@ Result<std::vector<std::uint64_t>> list_files(const std::string& directory) {
 // Numbers from a later file are always higher, even than those of records that can no longer be
 // read. A file of 1 GiB holds fewer than 2^32 records, because each takes at least 4 KiB.
 std::uint64_t first_change(std::uint64_t file) { return file << 32; }
+std::uint64_t file_of(std::uint64_t change) { return change >> 32; }
 
 std::uint64_t random_id() {
     std::random_device random;
@@ -63,10 +66,20 @@ ObjectStore::ObjectStore(std::string directory, System system)
     : directory_(std::move(directory)), system_(std::move(system)) {}
 
 ObjectStore::~ObjectStore() {
-    if (!finisher_.joinable()) return;
     {
         std::lock_guard lock(mutex_);
         closing_ = true;
+        closing_changed_.notify_all();
+    }
+    // This must end first. A copy that is saved in a file after the file was marked as finished
+    // could not be found again if RocksDB lost its location.
+    if (reclaimer_.joinable()) reclaimer_.join();
+    if (!finisher_.joinable()) return;
+    {
+        std::lock_guard lock(mutex_);
+        full_.push_back(current_);
+        if (copies_ != nullptr) full_.push_back(copies_);
+        all_full_ = true;
         changed_.notify_all();
     }
     finisher_.join();
@@ -90,22 +103,28 @@ Result<std::unique_ptr<ObjectStore>> ObjectStore::open(const std::string& direct
     std::uint64_t highest = 0;
     for (const auto number : *numbers) {
         highest = std::max(highest, number);
-        auto file = data::open_file(directory, file_name(number));
+        auto file = store->system_.open_file(directory, file_name(number));
         if (!file) return std::unexpected(file.error());
         const auto size = (*file)->size();
         if (!size) return std::unexpected(size.error());
         const auto finished = store->metadata_->is_finished(number);
         if (!finished) return std::unexpected(finished.error());
-        auto scan = *finished ? data::ScanResult() : data::scan(**file);
+        // The scan can read bytes that were written before the program stopped, but never flushed.
+        // Flush them first: a saved location must point to bytes that survive a power failure.
+        auto scan = *finished ? data::ScanResult()
+                              : (*file)->flush().and_then([&] { return data::scan(**file); });
         auto opened = RecordFile::open(std::move(*file));
         if (!scan || !opened) {
             // Its objects cannot be checked, so a GET for one of them returns an error.
             store->problems_.push_back(
                 {Problem::Kind::unreadable_file, number, {0, *size}, std::nullopt});
+            if (!*finished) store->unknown_copies_ = true;
             continue;
         }
         if (!*finished) scans.emplace(number, std::move(*scan));
-        store->files_.emplace(number, DataFile{number, std::move(*opened), 0});
+        DataFile added{number, std::move(*opened), 0};
+        added.finished = *finished;
+        store->files_.emplace(number, std::move(added));
     }
     if (auto restored = store->restore(scans); !restored) {
         return std::unexpected(restored.error());
@@ -120,12 +139,27 @@ Result<std::unique_ptr<ObjectStore>> ObjectStore::open(const std::string& direct
     // stays unmarked, so that they are found again on every start.
     for (const auto& [number, scan] : scans) {
         const auto in_file = [&](const Problem& problem) { return problem.file == number; };
-        if (scan.read_error || std::ranges::any_of(store->problems_, in_file)) continue;
+        if (scan.read_error || std::ranges::any_of(store->problems_, in_file)) {
+            // Copies have numbers from other files, and are never in a file with other records.
+            const auto is_own = [&](const FoundRecord& record) {
+                return file_of(record.change.number) == number;
+            };
+            const auto is_own_suspect = [&](const auto& suspect) {
+                return suspect.record && is_own(*suspect.record);
+            };
+            if (std::ranges::none_of(scan.records, is_own) &&
+                std::ranges::none_of(scan.suspects, is_own_suspect)) {
+                store->unknown_copies_ = true;
+            }
+            continue;
+        }
         if (auto marked = store->metadata_->mark_finished(number); !marked) {
             return std::unexpected(marked.error());
         }
+        store->files_.at(number).finished = true;
     }
     store->finisher_ = std::thread([&store = *store] { store.finish_files(); });
+    store->reclaimer_ = std::thread([&store = *store] { store.reclaim_when_full(); });
     return store;
 }
 
@@ -146,14 +180,23 @@ Result<void> ObjectStore::restore(const std::map<std::uint64_t, data::ScanResult
         for (const auto& record : scan.records) {
             const auto entry = entry_for(file, record.change, record.range);
             const auto [found, added] = last.try_emplace(record.change.name, entry);
-            if (!added && found->second.change < entry.change) found->second = entry;
+            if (!added && found->second.change <= entry.change) found->second = entry;
         }
     }
     for (const auto& [name, entry] : last) {
         const auto saved = metadata_->get(name);
         if (!saved) return std::unexpected(saved.error());
-        if (*saved && (*saved)->change >= entry.change) continue;
-        if (auto restored = metadata_->save(name, entry); !restored) return restored;
+        if (*saved && (*saved)->change > entry.change) continue;
+        // With the same number, this is the saved object itself or a copy of it. The copy may not
+        // have been flushed. It must have been if the original was deleted, so use it only then.
+        if (*saved && (*saved)->change == entry.change &&
+            (!(*saved)->location || files_.contains((*saved)->location->file))) {
+            continue;
+        }
+        // RocksDB holds all there is to know about a deletion, so only an object needs a copy.
+        const auto restored = entry.location ? restore_object(std::string(name), entry)
+                                             : metadata_->save(name, entry);
+        if (!restored) return restored;
     }
 
     for (const auto& [file, scan] : scans) {
@@ -166,6 +209,12 @@ Result<void> ObjectStore::restore(const std::map<std::uint64_t, data::ScanResult
             if (!saved) return std::unexpected(saved.error());
             const auto change = *saved ? (*saved)->change : 0;
             if (change > record->change.number) continue;  // replaced or deleted since
+            // An unfinished copy of an object that is still in its old place does no harm.
+            const auto& location = *saved ? (*saved)->location : std::nullopt;
+            if (change == record->change.number && location && location->file != file &&
+                files_.contains(location->file)) {
+                continue;
+            }
             // A location is saved only once the object is complete, so it was damaged later.
             const auto kind = change == record->change.number ? Problem::Kind::damaged
                                                               : Problem::Kind::suspect;
@@ -173,6 +222,30 @@ Result<void> ObjectStore::restore(const std::map<std::uint64_t, data::ScanResult
         }
     }
     return {};
+}
+
+Result<void> ObjectStore::restore_object(const std::string& name, const Entry& entry) {
+    // The bytes may be only in memory. If a flush of them failed before the program stopped, Linux
+    // no longer tries to save them, and a later flush reports success without doing so. Only bytes
+    // that this run has written and flushed itself are certain to be on the disk.
+    const auto& [file, range] = *entry.location;
+    const auto bytes = files_.at(file).records->read(range, {0, range.size});
+    if (!bytes) return std::unexpected(bytes.error());
+    while (true) {
+        if (copies_ == nullptr) {
+            auto made = create_file(files_.rbegin()->first);
+            if (!made) return std::unexpected(made.error());
+            const auto number = made->number;
+            copies_ = &files_.emplace(number, std::move(*made)).first->second;
+        }
+        copies_->copied.insert(name);
+        // The copy keeps its number, because it is not a new change.
+        const auto copy = copies_->records->append({entry.change, name}, *bytes);
+        if (copy) return metadata_->save(name, {entry.change, Location{copies_->number, *copy}});
+        if (copy.error().code != ErrorCode::full) return std::unexpected(copy.error());
+        full_.push_back(copies_);
+        copies_ = nullptr;
+    }
 }
 
 Result<void> ObjectStore::put(std::string_view name, std::span<const std::byte> bytes) {
@@ -194,6 +267,7 @@ Result<void> ObjectStore::change(std::string_view name, bool removed,
     while (true) {
         changed_.wait(lock, [&] { return !replacing_; });
         DataFile& file = *current_;
+        const auto number = file.number;
         const data::Change change{++file.last_change, std::string(name), removed};
         ++file.changing;
         lock.unlock();
@@ -204,10 +278,11 @@ Result<void> ObjectStore::change(std::string_view name, bool removed,
 
         const auto code = result ? std::nullopt : std::optional(result.error().code);
         if (code == ErrorCode::full) {
-            // Another change may have replaced the file already.
+            // Another change may have replaced the file already. It may even be deleted by now, so
+            // `file` must not be used here.
             changed_.wait(lock, [&] { return !replacing_; });
-            if (current_ == &file) result = replace_current(lock);
-            if (result || current_ != &file) continue;
+            if (current_->number == number) result = replace_current(lock);
+            if (result || current_->number != number) continue;
         } else if (code && code != ErrorCode::invalid) {
             file.failed = true;
         }
@@ -245,46 +320,328 @@ void ObjectStore::finish_files() {
     const auto is_ready = [](const DataFile* file) { return file->changing == 0; };
     std::unique_lock lock(mutex_);
     while (true) {
-        changed_.wait(lock, [&] { return closing_ || std::ranges::any_of(full_, is_ready); });
+        changed_.wait(lock, [&] { return all_full_ || std::ranges::any_of(full_, is_ready); });
         std::vector<std::uint64_t> ready;
         for (const auto* file : full_) {
             if (is_ready(file) && !file->failed) ready.push_back(file->number);
         }
         std::erase_if(full_, is_ready);
         if (ready.empty()) {
-            if (closing_) return;
+            if (all_full_) return;
             continue;
         }
         lock.unlock();
         // If this fails, the files are scanned on the next start.
+        std::size_t marked = 0;
         if (metadata_->save_outside_log()) {
-            for (const auto number : ready) {
-                if (!metadata_->mark_finished(number)) break;
-            }
+            while (marked < ready.size() && metadata_->mark_finished(ready[marked])) ++marked;
         }
         lock.lock();
+        for (std::size_t i = 0; i < marked; ++i) {
+            auto& file = files_.at(ready[i]);
+            file.finished = true;
+            file.copied.clear();
+        }
     }
+}
+
+void ObjectStore::reclaim_when_full() {
+    using Clock = std::chrono::steady_clock;
+    Clock::duration pause = system_.check_interval;
+    std::unique_lock lock(mutex_);
+    while (!closing_changed_.wait_for(lock, pause, [&] { return closing_; })) {
+        lock.unlock();
+        pause = system_.check_interval;
+        const auto full = is_disk_full();
+        Result<void> result;
+        if (!full) {
+            result = std::unexpected(full.error());
+        } else if (*full) {
+            const auto start = Clock::now();
+            result = reclaim();
+            // Leaves most of the disk's time to clients, however slow the disk is.
+            pause = std::max(pause, 10 * (Clock::now() - start));
+        }
+        lock.lock();
+        if (!result) {
+            reclaim_error_ = result.error();
+        } else if (*full) {
+            reclaim_error_.reset();
+        }
+    }
+}
+
+std::optional<Error> ObjectStore::reclaim_error() const {
+    std::lock_guard lock(mutex_);
+    return reclaim_error_;
+}
+
+Result<bool> ObjectStore::is_disk_full() const {
+    const auto used = system_.used_share(directory_);
+    if (!used) return std::unexpected(used.error());
+    return *used > 0.75;
+}
+
+bool ObjectStore::is_closing() const {
+    std::lock_guard lock(mutex_);
+    return closing_;
+}
+
+Result<void> ObjectStore::reclaim() {
+    std::lock_guard one_at_a_time(reclaiming_);
+    // Which files are finished must be known before the scan. In any other file, an object could
+    // get its location after the scan has passed its name, and would look dead.
+    std::map<std::uint64_t, std::uint64_t> live;  // the size of the live records in each file
+    auto first_unfinished = std::numeric_limits<std::uint64_t>::max();
+    std::set<std::string, std::less<>> copied;  // names in unfinished files for copies
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& [number, file] : files_) {
+            if (file.finished) {
+                live.emplace(number, 0);
+            } else {
+                first_unfinished = std::min(first_unfinished, number);
+                copied.insert(file.copied.begin(), file.copied.end());
+            }
+        }
+    }
+
+    // A restart scans only unfinished files. Older changes to a name are in the file of the last
+    // one or in a file with a lower number, so if all of those are finished, none can come back.
+    // Only copies can be in a later file.
+    std::vector<std::pair<std::string, Entry>> deleted;
+    const auto scanned = metadata_->for_each([&](std::string_view name, const Entry& entry) {
+        if (entry.location) {
+            const auto file = live.find(entry.location->file);
+            if (file == live.end()) return;
+            file->second += RecordFile::record_size(name.size(), entry.location->range.size);
+        } else if (file_of(entry.change) < first_unfinished && !unknown_copies_ &&
+                   !copied.contains(name)) {
+            deleted.emplace_back(name, entry);
+        }
+    });
+    if (!scanned) return scanned;  // a file may only look dead
+
+    Result<void> result;
+    std::erase_if(live, [&](const auto& file) {
+        if (file.second != 0) return false;
+        if (auto removed = delete_file(file.first); !removed && result) result = removed;
+        return true;
+    });
+    if (auto done = copy_from_files(live); !done && result) result = done;
+    constexpr std::size_t kGroup = 1000;  // names that share a flush
+    for (std::span rest(deleted); !rest.empty() && !is_closing();) {
+        const auto group = rest.first(std::min(kGroup, rest.size()));
+        rest = rest.subspan(group.size());
+        if (auto forgotten = forget(group); !forgotten) return forgotten;
+    }
+    return result;
+}
+
+Result<void> ObjectStore::copy_from_files(const std::map<std::uint64_t, std::uint64_t>& live) {
+    struct Candidate {
+        std::uint64_t number, live, size;
+        std::vector<std::pair<std::string, Entry>> objects = {};
+        // Copying from such a file writes at most half a byte for each byte it frees.
+        bool is_mostly_dead() const { return 3 * live <= size; }
+    };
+    const auto find_records = [&](std::uint64_t number) -> std::shared_ptr<const RecordFile> {
+        std::lock_guard lock(mutex_);
+        const auto found = files_.find(number);
+        return found == files_.end() ? nullptr : found->second.records;
+    };
+
+    // On a full disk, a file is worth copying from if a third of it is dead. That writes at most
+    // two bytes for each byte it frees.
+    const auto full = is_disk_full();
+    if (!full) return std::unexpected(full.error());
+    Result<void> result;
+    std::vector<Candidate> candidates;
+    for (const auto& [number, live_size] : live) {
+        const auto records = find_records(number);
+        if (!records) continue;
+        const auto size = records->records_size();
+        if (!size) {
+            if (result) result = std::unexpected(size.error());
+            continue;
+        }
+        const Candidate file{number, live_size, *size};
+        if (file.is_mostly_dead() || (*full && 3 * live_size <= 2 * *size)) {
+            candidates.push_back(file);
+        }
+    }
+    if (candidates.empty()) return result;
+    std::ranges::sort(candidates, {}, [](const Candidate& file) {
+        return static_cast<double>(file.live) / static_cast<double>(file.size);
+    });
+
+    std::map<std::uint64_t, Candidate*> by_number;
+    for (auto& file : candidates) by_number.emplace(file.number, &file);
+    const auto scanned = metadata_->for_each([&](std::string_view name, const Entry& entry) {
+        if (!entry.location) return;
+        const auto found = by_number.find(entry.location->file);
+        if (found != by_number.end()) found->second->objects.emplace_back(name, entry);
+    });
+    if (!scanned) return scanned;  // a file may only look empty
+
+    for (const auto& file : candidates) {
+        if (!file.is_mostly_dead()) {
+            const auto still_full = is_disk_full();
+            if (!still_full) return std::unexpected(still_full.error());
+            if (!*still_full) break;
+        }
+        bool emptied = true;
+        for (const auto& [name, entry] : file.objects) {
+            if (is_closing()) return result;  // the file still has objects, so it must stay
+            const auto range = entry.location->range;
+            // This checks the bytes, so a damaged object stays where it is.
+            const auto bytes = find_records(file.number)->read(range, {0, range.size});
+            if (!bytes) {
+                if (result) result = std::unexpected(bytes.error());
+                emptied = false;
+                continue;
+            }
+            if (auto moved = move_object(name, entry, *bytes); !moved) return moved;
+        }
+        if (!emptied) continue;
+        if (auto removed = delete_file(file.number); !removed && result) result = removed;
+    }
+    return result;
+}
+
+Result<void> ObjectStore::move_object(const std::string& name, const Entry& entry,
+                                      std::span<const std::byte> bytes) {
+    std::unique_lock lock(mutex_);
+    while (true) {
+        if (copies_ == nullptr) {
+            if (auto made = create_file_for_copies(lock); !made) return made;
+        }
+        DataFile& file = *copies_;
+        file.copied.insert(name);
+        ++file.changing;
+        lock.unlock();
+        // The copy keeps its number, because it is not a new change.
+        const auto range = file.records->append({entry.change, name}, bytes);
+        lock.lock();
+
+        Result<void> result;
+        if (range) {
+            // Clients can change the object while it is copied, but not from here on.
+            changed_.wait(lock, [&] { return !locked_.contains(name); });
+            const auto locked = locked_.emplace(name).first;
+            lock.unlock();
+            const auto now = metadata_->get(name);
+            if (!now) {
+                result = std::unexpected(now.error());
+            } else if (*now == entry) {
+                result = metadata_->save(name, {entry.change, Location{file.number, *range}});
+            }
+            lock.lock();
+            locked_.erase(locked);
+        } else {
+            result = std::unexpected(range.error());
+        }
+        --file.changing;
+        changed_.notify_all();
+        if (result) return result;
+
+        copies_ = nullptr;
+        if (range || range.error().code != ErrorCode::full) {
+            file.failed = true;
+            return result;
+        }
+        full_.push_back(&file);
+    }
+}
+
+Result<void> ObjectStore::create_file_for_copies(std::unique_lock<std::mutex>& lock) {
+    // One file is made at a time, so that no two get the same number.
+    changed_.wait(lock, [&] { return !replacing_; });
+    const auto highest = files_.rbegin()->first;
+    replacing_ = true;
+    lock.unlock();
+    auto made = create_file(highest);
+    lock.lock();
+    replacing_ = false;
+    changed_.notify_all();
+    if (!made) return std::unexpected(made.error());
+    const auto number = made->number;
+    copies_ = &files_.emplace(number, std::move(*made)).first->second;
+    return {};
+}
+
+Result<void> ObjectStore::delete_file(std::uint64_t number) {
+    std::unique_lock lock(mutex_);
+    const auto found = files_.find(number);
+    // GETs share the file only under the lock, so if none has it now, none can get it later.
+    if (found == files_.end() || found->second.records.use_count() > 1) return {};
+    auto file = files_.extract(found);
+    lock.unlock();
+    // A power failure can bring the file back. It stays marked as finished, so that it is not
+    // scanned then: the names deleted from it may be forgotten.
+    auto removed = system_.remove_file(directory_, file_name(number));
+    if (!removed) {
+        lock.lock();
+        files_.insert(std::move(file));  // for a later call
+    }
+    return removed;
+}
+
+Result<void> ObjectStore::forget(std::span<const std::pair<std::string, Entry>> deleted) {
+    std::vector<std::string> names;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& [name, entry] : deleted) {
+            // A name that is being changed can wait for a later call.
+            if (locked_.insert(name).second) names.push_back(name);
+        }
+    }
+    const auto locked = names;
+
+    Result<void> result;
+    std::map<std::string_view, const Entry*> seen;
+    for (const auto& [name, entry] : deleted) seen.emplace(name, &entry);
+    std::erase_if(names, [&](const std::string& name) {
+        const auto now = metadata_->get(name);
+        if (!now && result) result = std::unexpected(now.error());
+        return !now || *now != *seen.at(name);
+    });
+    if (result && !names.empty()) result = metadata_->forget(names);
+
+    std::lock_guard lock(mutex_);
+    for (const auto& name : locked) locked_.erase(name);
+    changed_.notify_all();
+    return result;
 }
 
 Result<std::optional<std::vector<std::byte>>> ObjectStore::get(std::string_view name) const {
     if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
-    const auto entry = metadata_->get(name);
-    if (!entry) return std::unexpected(entry.error());
-    if (!*entry || !(*entry)->location) return std::nullopt;
-    const auto& location = *(*entry)->location;
-    const RecordFile* file = nullptr;
-    {
-        std::lock_guard lock(mutex_);
-        const auto found = files_.find(location.file);
-        if (found != files_.end()) file = found->second.records.get();
+    std::optional<Entry> last;
+    while (true) {
+        const auto entry = metadata_->get(name);
+        if (!entry) return std::unexpected(entry.error());
+        if (!*entry || !(*entry)->location) return std::nullopt;
+        const auto& location = *(*entry)->location;
+        system_.after_lookup();
+        std::shared_ptr<const RecordFile> file;  // keeps the file from being deleted
+        {
+            std::lock_guard lock(mutex_);
+            const auto found = files_.find(location.file);
+            if (found != files_.end()) file = found->second.records;
+        }
+        if (file) {
+            auto bytes = file->read(location.range, {0, location.range.size});
+            if (!bytes) return std::unexpected(bytes.error());
+            return std::move(*bytes);
+        }
+        // The file is deleted only after the name has changed, so look up the name again. If it
+        // has not changed, the file is lost.
+        if (last == *entry) {
+            const auto message = file_name(location.file) + " is missing or its start is damaged";
+            return std::unexpected(Error{ErrorCode::corrupt, message});
+        }
+        last = *entry;
     }
-    if (file == nullptr) {
-        const auto message = file_name(location.file) + " is missing or its start is damaged";
-        return std::unexpected(Error{ErrorCode::corrupt, message});
-    }
-    auto bytes = file->read(location.range, {0, location.range.size});
-    if (!bytes) return std::unexpected(bytes.error());
-    return std::move(*bytes);
 }
 
 }  // namespace ostore::store

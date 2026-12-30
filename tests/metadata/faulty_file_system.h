@@ -4,6 +4,7 @@
 #include <rocksdb/file_system.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -38,6 +39,10 @@ public:
         std::lock_guard lock(mutex_);
         failing_ = name;
     }
+    // While set, reads of the files that hold saved entries fail, except of what is in memory.
+    std::atomic<bool> fail_reads = false;
+    // While set, nothing can be written, as if the program had stopped at that moment.
+    std::atomic<bool> stopped = false;
     std::uint64_t log_flushes() const {
         std::lock_guard lock(mutex_);
         return log_flushes_;
@@ -62,6 +67,7 @@ public:
     rocksdb::IOStatus NewWritableFile(const std::string& name, const rocksdb::FileOptions& options,
                                       std::unique_ptr<rocksdb::FSWritableFile>* result,
                                       rocksdb::IODebugContext* debug) override {
+        if (stopped) return rocksdb::IOStatus::IOError("simulated stop");
         {
             std::lock_guard lock(mutex_);
             auto status = target()->NewWritableFile(name, options, result, debug);
@@ -71,6 +77,15 @@ public:
             *result = std::make_unique<FaultyFile>(std::move(*result), *this, name, id);
         }
         return step(rocksdb::IOStatus::OK());
+    }
+
+    rocksdb::IOStatus NewRandomAccessFile(const std::string& name,
+                                          const rocksdb::FileOptions& options,
+                                          std::unique_ptr<rocksdb::FSRandomAccessFile>* result,
+                                          rocksdb::IODebugContext* debug) override {
+        auto status = target()->NewRandomAccessFile(name, options, result, debug);
+        if (status.ok()) *result = std::make_unique<UnreadableFile>(std::move(*result), *this);
+        return status;
     }
 
     rocksdb::IOStatus RenameFile(const std::string& from, const std::string& to,
@@ -101,6 +116,24 @@ public:
     }
 
 private:
+    class UnreadableFile : public rocksdb::FSRandomAccessFileOwnerWrapper {
+    public:
+        UnreadableFile(std::unique_ptr<rocksdb::FSRandomAccessFile> file,
+                       const FaultyFileSystem& system)
+            : FSRandomAccessFileOwnerWrapper(std::move(file)), system_(system) {}
+
+        rocksdb::IOStatus Read(std::uint64_t offset, std::size_t size,
+                               const rocksdb::IOOptions& options, rocksdb::Slice* result,
+                               char* scratch, rocksdb::IODebugContext* debug) const override {
+            if (system_.fail_reads) return rocksdb::IOStatus::IOError("simulated failure");
+            return FSRandomAccessFileOwnerWrapper::Read(offset, size, options, result, scratch,
+                                                        debug);
+        }
+
+    private:
+        const FaultyFileSystem& system_;
+    };
+
     class FaultyFile : public rocksdb::FSWritableFileOwnerWrapper {
     public:
         FaultyFile(std::unique_ptr<rocksdb::FSWritableFile> file, FaultyFileSystem& system,
@@ -110,6 +143,16 @@ private:
               name_(std::move(name)),
               id_(id) {}
 
+        rocksdb::IOStatus Append(const rocksdb::Slice& bytes, const rocksdb::IOOptions& options,
+                                 rocksdb::IODebugContext* debug) override {
+            if (system_.stopped) return rocksdb::IOStatus::IOError("simulated stop");
+            return FSWritableFileOwnerWrapper::Append(bytes, options, debug);
+        }
+        rocksdb::IOStatus Append(const rocksdb::Slice& bytes, const rocksdb::IOOptions& options,
+                                 const rocksdb::DataVerificationInfo&,
+                                 rocksdb::IODebugContext* debug) override {
+            return Append(bytes, options, debug);
+        }
         rocksdb::IOStatus Sync(const rocksdb::IOOptions& options,
                                rocksdb::IODebugContext* debug) override {
             return flush(options, debug);

@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -95,6 +96,19 @@ Result<std::unique_ptr<File>> open_file(const std::string& directory, const std:
     Descriptor fd(::open((directory + "/" + name).c_str(), O_RDONLY | O_CLOEXEC));
     if (fd.get() < 0) return io_error("open " + name);
     return std::make_unique<LinuxFile>(std::move(fd));
+}
+
+Result<void> remove_file(const std::string& directory, const std::string& name) {
+    if (::unlink((directory + "/" + name).c_str()) != 0 && errno != ENOENT) {
+        return io_error("delete " + name);
+    }
+    return {};
+}
+
+Result<double> used_share(const std::string& directory) {
+    struct statvfs disk {};
+    if (::statvfs(directory.c_str(), &disk) != 0) return io_error("statvfs " + directory);
+    return 1 - static_cast<double>(disk.f_bavail) / static_cast<double>(disk.f_blocks);
 }
 
 Result<void> create_directory(const std::string& parent, const std::string& name) {
