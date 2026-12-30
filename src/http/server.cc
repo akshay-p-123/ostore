@@ -12,12 +12,18 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <charconv>
+#include <cstdint>
 #include <exception>
 #include <expected>
+#include <format>
+#include <limits>
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -54,6 +60,32 @@ std::expected<std::string, status> name_of(std::string_view target) {
     return std::move(*name);
 }
 
+// A number too large for 64 bits becomes the largest one, which is past the end of any object.
+std::optional<std::uint64_t> parse_position(std::string_view text) {
+    std::uint64_t number = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (error == std::errc::invalid_argument || end != text.data() + text.size()) return {};
+    if (error == std::errc::result_out_of_range) return std::numeric_limits<std::uint64_t>::max();
+    return number;
+}
+
+// The part that a Range header asks for: "bytes=0-4", "bytes=5-" or "bytes=-5". Returns nothing for
+// anything else, also for several ranges. HTTP allows ignoring those, so they get the whole object.
+std::optional<store::Part> parse_range(std::string_view text) {
+    constexpr std::string_view kUnit = "bytes=";
+    if (!beast::iequals(text.substr(0, kUnit.size()), kUnit)) return std::nullopt;
+    text.remove_prefix(kUnit.size());
+    const auto dash = text.find('-');
+    if (dash == text.npos) return std::nullopt;
+    const auto last = parse_position(text.substr(dash + 1));
+    if (dash == 0) return last ? std::optional<store::Part>(store::Last{*last}) : std::nullopt;
+    const auto first = parse_position(text.substr(0, dash));
+    if (!first) return std::nullopt;
+    if (dash + 1 == text.size()) return store::FromTo{*first};
+    if (!last || *last < *first) return std::nullopt;
+    return store::FromTo{*first, *last};
+}
+
 status status_for(const data::Error& error) {
     return error.code == ErrorCode::invalid ? status::bad_request : status::internal_server_error;
 }
@@ -84,6 +116,7 @@ struct Reply {
     status code;
     std::vector<std::byte> body = {};
     std::string etag = {};  // without its quotes, or empty if there is no object to describe
+    std::string content_range = {};  // which bytes of the object these are, if not all of them
 };
 
 }  // namespace
@@ -180,10 +213,22 @@ private:
         if (request.method() == protocol::verb::get) {
             connection.answering = true;
             connection.stream.expires_never();
-            auto object = co_await on_worker([&] { return store_.get(*name); }); //like in typescript
+            const auto part = parse_range(values_of(request, "range").value_or(""));
+            auto object = co_await on_worker([&] {
+                return store_.get(*name, part.value_or(store::FromTo{}));
+            }); //like in typescript
             if (!object) co_return Reply{status_for(object.error())};
             if (!*object) co_return Reply{status::not_found};
-            co_return Reply{status::ok, std::move((*object)->bytes), std::move((*object)->etag)};
+            auto& [bytes, etag, offset, object_size] = **object;
+            if (!part) co_return Reply{status::ok, std::move(bytes), std::move(etag)};
+            if (bytes.empty()) {
+                co_return Reply{.code = status::range_not_satisfiable,
+                                .content_range = std::format("bytes */{}", object_size)};
+            }
+            auto content_range =
+                std::format("bytes {}-{}/{}", offset, offset + bytes.size() - 1, object_size);
+            co_return Reply{status::partial_content, std::move(bytes), std::move(etag),
+                            std::move(content_range)};
         }
         if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
         auto size = parser.content_length();
@@ -250,6 +295,9 @@ private:
         protocol::response<Body> response(reply.code, 11);
         response.body() = {reinterpret_cast<const char*>(reply.body.data()), reply.body.size()};
         if (!reply.etag.empty()) response.set(protocol::field::etag, '"' + reply.etag + '"');
+        if (!reply.content_range.empty()) {
+            response.set(protocol::field::content_range, reply.content_range);
+        }
         response.keep_alive(keep_alive);
         response.prepare_payload();
         protocol::response_serializer<Body> serializer(response);

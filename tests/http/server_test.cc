@@ -6,6 +6,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <boost/beast/http.hpp>
 #include <chrono>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1238,6 +1241,109 @@ TEST_F(ServerTest, EtagStaysTheSameAfterARestartAndACopy) {
 
     ASSERT_NO_FATAL_FAILURE(restart());
     ASSERT_NO_FATAL_FAILURE(expect_hello());
+}
+
+std::string get_range(const std::string& path, const std::string& range) {
+    return sign({.method = "GET", .target = path, .headers = {{"range", range}}}).bytes();
+}
+
+TEST_F(ServerTest, RangeReturnsOnlyThoseBytes) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello world")), 200U);
+    struct Case {
+        std::string range, body, content_range;
+    };
+    const std::vector<Case> cases = {
+        {"bytes=0-4", "hello", "bytes 0-4/11"},
+        {"bytes=5-", " world", "bytes 5-10/11"},
+        {"bytes=-5", "world", "bytes 6-10/11"},
+        {"bytes=10-10", "d", "bytes 10-10/11"},
+        {"bytes=0-", "hello world", "bytes 0-10/11"},
+        // Ends after the object.
+        {"bytes=6-11", "world", "bytes 6-10/11"},
+        {"bytes=-12", "hello world", "bytes 0-10/11"},
+        // 2^64 - 1, 2^64, and far more.
+        {"bytes=6-18446744073709551615", "world", "bytes 6-10/11"},
+        {"bytes=6-18446744073709551616", "world", "bytes 6-10/11"},
+        {"bytes=-99999999999999999999999999", "hello world", "bytes 0-10/11"},
+    };
+    for (const auto& [range, body, content_range] : cases) {
+        SCOPED_TRACE(range);
+        const auto got = client.request(get_range("/bucket/x", range));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->status, 206U);
+        EXPECT_EQ(got->body, body);
+        EXPECT_EQ(got->header("Content-Range"), content_range);
+        EXPECT_EQ(got->header("ETag"), "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"");
+    }
+}
+
+TEST_F(ServerTest, RangeWithoutAnyByteOfTheObjectIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello world")), 200U);
+    ASSERT_EQ(status_of(put_request("/bucket/empty", "")), 200U);
+    const std::vector<std::array<std::string, 3>> cases = {
+        {"/bucket/x", "bytes=11-", "bytes */11"},
+        {"/bucket/x", "bytes=11-20", "bytes */11"},
+        {"/bucket/x", "bytes=18446744073709551616-", "bytes */11"},
+        {"/bucket/x", "bytes=-0", "bytes */11"},
+        {"/bucket/empty", "bytes=0-", "bytes */0"},
+        {"/bucket/empty", "bytes=0-0", "bytes */0"},
+        {"/bucket/empty", "bytes=-5", "bytes */0"},
+    };
+    for (const auto& [path, range, content_range] : cases) {
+        SCOPED_TRACE(path + " " + range);
+        const auto got = client.request(get_range(path, range));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->status, 416U);
+        EXPECT_EQ(got->header("Content-Range"), content_range);
+    }
+    EXPECT_EQ(status_of(get_range("/bucket/unknown", "bytes=0-4")), 404U);
+}
+
+TEST_F(ServerTest, RangeThatIsNotUnderstoodReturnsTheWholeObject) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello world")), 200U);
+    for (const std::string range :
+         {"bytes=4-0", "bytes=-", "bytes=", "bytes", "0-4", "bytes=a-4", "bytes=0-b", "bytes=0",
+          "bytes=+0-4", "bytes=0--4", "bytes=0x0-4", "bytes=0-4-5", "lines=0-4", "bytes=0-1,3-4"}) {
+        SCOPED_TRACE(range);
+        const auto got = client.request(get_range("/bucket/x", range));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->status, 200U);
+        EXPECT_EQ(got->body, "hello world");
+        EXPECT_EQ(got->headers.count("Content-Range"), 0U);
+    }
+    // Two headers are several ranges too.
+    auto twice = sign({.method = "GET", .target = "/bucket/x"});
+    twice.more_lines = "range: bytes=0-1\r\nrange: bytes=3-4\r\n";
+    const auto got = client.request(twice.bytes());
+    ASSERT_TRUE(got);
+    EXPECT_EQ(got->status, 200U);
+    EXPECT_EQ(got->body, "hello world");
+}
+
+TEST_F(ServerTest, DamagedBlockOfARangeIsNotSent) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const std::string body = std::string(4096, 'a') + std::string(4096, 'b');
+    ASSERT_EQ(status_of(put_request("/bucket/x", body)), 200U);
+    const auto saved = disk.durable();
+    const auto object = std::ranges::search(saved, std::as_bytes(std::span(body)));
+    ASSERT_FALSE(object.empty());
+    disk.damage(static_cast<std::uint64_t>(object.begin() - saved.begin()) + 5000);  // in block 2
+    Client client(server->port());
+    const auto first = client.request(get_range("/bucket/x", "bytes=0-4095"));
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->status, 206U);
+    EXPECT_EQ(first->body, body.substr(0, 4096));
+    const auto second = client.request(get_range("/bucket/x", "bytes=4095-4096"));
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->status, 500U);
+    EXPECT_FALSE(second->body.contains("ab"));  // the two bytes that were asked for
+    EXPECT_EQ(second->headers.count("ETag"), 0U);
 }
 
 }  // namespace

@@ -41,7 +41,10 @@ using ostore::data::ErrorCode;
 using ostore::data::File;
 using ostore::data::Result;
 using ostore::metadata::MetadataStore;
+using ostore::store::FromTo;
+using ostore::store::Last;
 using ostore::store::ObjectStore;
+using ostore::store::Part;
 using ostore::store::Problem;
 using Bytes = std::vector<std::byte>;
 using Objects = std::map<std::string, Bytes>;
@@ -242,14 +245,14 @@ TEST_F(ObjectStoreTest, EtagIsSavedAsItIsGiven) {
     const std::vector<std::string> etags = {"first", "", "0123-12", std::string(255, 'e')};
     for (const auto& etag : etags) {
         ASSERT_TRUE(store->put("x", bytes, etag));
-        EXPECT_EQ(store->get("x").value(), (Object{bytes, etag}));
+        EXPECT_EQ(store->get("x").value(), (Object{bytes, etag, 0, bytes.size()}));
         ASSERT_NO_FATAL_FAILURE(open());
-        EXPECT_EQ(store->get("x").value(), (Object{bytes, etag}));
+        EXPECT_EQ(store->get("x").value(), (Object{bytes, etag, 0, bytes.size()}));
     }
     const auto too_long = store->put("x", filled(10, 2), std::string(256, 'e'));
     ASSERT_FALSE(too_long);
     EXPECT_EQ(too_long.error().code, ErrorCode::invalid);
-    EXPECT_EQ(store->get("x").value(), (Object{bytes, etags.back()}));
+    EXPECT_EQ(store->get("x").value(), (Object{bytes, etags.back(), 0, bytes.size()}));
 }
 
 TEST_F(ObjectStoreTest, StoreInAnOlderFormatIsRefusedAndNotChanged) {
@@ -1124,6 +1127,98 @@ protected:
         ostore::data::remove_file;
     std::future<Result<std::optional<Bytes>>> getting;
 };
+
+// Bytes that differ from their neighbors, so that a shifted range cannot look right.
+Bytes counting(std::size_t size) {
+    Bytes bytes(size);
+    for (std::size_t i = 0; i < size; ++i) bytes[i] = std::byte(i % 251);
+    return bytes;
+}
+
+TEST_F(ObjectStoreTest, GetReturnsOnlyThePartThatWasAskedFor) {
+    const auto bytes = counting(10000);
+    put("x", bytes);
+    const auto expect_part = [&](Part part, std::uint64_t offset, std::uint64_t size) {
+        const auto x = store->get("x", part);
+        ASSERT_TRUE(x && *x);
+        const auto from = bytes.begin() + static_cast<std::ptrdiff_t>(offset);
+        EXPECT_EQ((*x)->bytes, Bytes(from, from + static_cast<std::ptrdiff_t>(size)));
+        EXPECT_EQ((*x)->offset, offset);
+        EXPECT_EQ((*x)->size, bytes.size());
+        EXPECT_EQ((*x)->etag, tag_of(bytes));
+    };
+    // Every pair of positions around the edges of the 4 KiB blocks and of the object.
+    const std::vector<std::uint64_t> edges = {0, 1, 4095, 4096, 4097, 8191, 8192, 8193, 9998, 9999};
+    for (const auto first : edges) {
+        for (const auto last : edges) {
+            SCOPED_TRACE(std::to_string(first) + "-" + std::to_string(last));
+            if (first <= last) expect_part(FromTo{first, last}, first, last - first + 1);
+        }
+        expect_part(FromTo{first}, first, 10000 - first);
+        expect_part(FromTo{first, 10000}, first, 10000 - first);
+        expect_part(Last{first + 1}, 10000 - (first + 1), first + 1);
+    }
+    expect_part(Last{10001}, 0, 10000);
+    expect_part(Last{std::numeric_limits<std::uint64_t>::max()}, 0, 10000);
+}
+
+TEST_F(ObjectStoreTest, PartOutsideTheObjectIsEmpty) {
+    put("x", filled(10, 1));
+    put("empty", {});
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    const auto expect_nothing = [&](const std::string& name, Part part, std::uint64_t size) {
+        const auto object = store->get(name, part);
+        ASSERT_TRUE(object && *object);
+        EXPECT_TRUE((*object)->bytes.empty());
+        EXPECT_EQ((*object)->size, size);
+    };
+    expect_nothing("x", FromTo{10}, 10);
+    expect_nothing("x", FromTo{max, max}, 10);
+    expect_nothing("x", Last{0}, 10);
+    expect_nothing("empty", FromTo{}, 0);
+    expect_nothing("empty", FromTo{0, 0}, 0);
+    expect_nothing("empty", Last{5}, 0);
+    EXPECT_EQ(store->get("unknown", Last{5}).value(), std::nullopt);
+}
+
+TEST_F(ObjectStoreTest, OnlyDamageInABlockOfThePartStopsAGet) {
+    const auto bytes = counting(12288);
+    put("x", bytes);
+    ASSERT_NO_FATAL_FAILURE(flip(data_file(), find(bytes) + 5000));  // in the second of 3 blocks
+    EXPECT_TRUE(store->get("x", FromTo{0, 4095}));
+    EXPECT_TRUE(store->get("x", FromTo{8192}));
+    // None of these includes the damaged byte, except the last. They touch its block.
+    for (const Part part : {Part(FromTo{4096, 4096}), Part(FromTo{0, 4096}), Part(FromTo{8191}),
+                            Part(Last{4097}), Part(FromTo{})}) {
+        const auto x = store->get("x", part);
+        ASSERT_FALSE(x);
+        EXPECT_EQ(x.error().code, ErrorCode::corrupt);
+    }
+}
+
+// Replaces a 5000-byte object by one of 9000 bytes while a GET of its last 5 bytes is running.
+TEST_F(ReclaimTest, PartComesFromOneVersionWhileTheObjectIsReplaced) {
+    for (const bool file_is_deleted : {false, true}) {
+        SCOPED_TRACE(file_is_deleted);
+        put("x", filled(5000, 1));
+        ASSERT_NO_FATAL_FAILURE(open());
+        looked_up.close();
+        auto part = std::async(std::launch::async, [this] { return store->get("x", Last{5}); });
+        const bool reached = looked_up.wait_until_reached();
+        const auto replaced = try_put("x", filled(9000, 2));
+        const auto reclaimed = file_is_deleted ? reclaim_here(*store) : Result<void>();
+        looked_up.open();
+        const auto x = part.get();
+        ASSERT_TRUE(reached && replaced && reclaimed);
+        ASSERT_TRUE(x && *x);
+        // The old version, unless its file is gone.
+        const auto whole = file_is_deleted ? filled(9000, 2) : filled(5000, 1);
+        EXPECT_EQ((*x)->bytes, Bytes(5, whole[0]));
+        EXPECT_EQ((*x)->offset, whole.size() - 5);
+        EXPECT_EQ((*x)->size, whole.size());
+        EXPECT_EQ((*x)->etag, tag_of(whole));
+    }
+}
 
 TEST_F(ReclaimTest, FileWithOnlyDeletedObjectsIsDeleted) {
     put("x", filled(5000, 1));

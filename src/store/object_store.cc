@@ -55,6 +55,17 @@ std::uint64_t random_id() {
     return std::uint64_t{random()} << 32 | random();
 }
 
+// Where the part is in an object of this size. Its size is 0 if it has none of the object's bytes.
+Range range_of(const Part& part, std::uint64_t object_size) {
+    if (const auto* last = std::get_if<Last>(&part)) {
+        const auto count = std::min(last->count, object_size);
+        return {object_size - count, count};
+    }
+    const auto& [first, last] = std::get<FromTo>(part);
+    if (first >= object_size || last < first) return {0, 0};
+    return {first, std::min(last, object_size - 1) - first + 1};
+}
+
 Entry entry_for(std::uint64_t file, const data::Change& change, Range range) {
     if (change.removed) return {change.number, std::nullopt};
     return {change.number, Location{file, range, change.etag}};
@@ -617,7 +628,7 @@ Result<void> ObjectStore::forget(std::span<const std::pair<std::string, Entry>> 
     return result;
 }
 
-Result<std::optional<Object>> ObjectStore::get(std::string_view name) const {
+Result<std::optional<Object>> ObjectStore::get(std::string_view name, Part part) const {
     if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
     std::optional<Entry> last;
     while (true) {
@@ -633,9 +644,11 @@ Result<std::optional<Object>> ObjectStore::get(std::string_view name) const {
             if (found != files_.end()) file = found->second.records;
         }
         if (file) {
-            auto bytes = file->read(location.range, {0, location.range.size});
+            // The size comes from the same lookup as the location, so both are of one version.
+            const auto wanted = range_of(part, location.range.size);
+            auto bytes = file->read(location.range, wanted);
             if (!bytes) return std::unexpected(bytes.error());
-            return Object{std::move(*bytes), location.etag};
+            return Object{std::move(*bytes), location.etag, wanted.offset, location.range.size};
         }
         // The file is deleted only after the name has changed, so look up the name again. If it
         // has not changed, the file is lost.

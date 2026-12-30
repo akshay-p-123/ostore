@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "data/data_file.h"
@@ -42,9 +44,23 @@ struct Problem {
     std::optional<std::string> name;  // if it could be read
 };
 
+// The bytes from `first` to `last`, both included and counted from 0.
+struct FromTo {
+    std::uint64_t first = 0;
+    std::uint64_t last = std::numeric_limits<std::uint64_t>::max();
+};
+// The last `count` bytes.
+struct Last {
+    std::uint64_t count;
+};
+// Which bytes of an object to read. Whatever lies past the object's end is left out.
+using Part = std::variant<FromTo, Last>;
+
 struct Object {
-    std::vector<std::byte> bytes;
-    std::string etag;  // as given to the PUT of these bytes
+    std::vector<std::byte> bytes;  // of the part that was asked for
+    std::string etag;              // as given to the PUT of this object
+    std::uint64_t offset = 0;      // where `bytes` starts in the object
+    std::uint64_t size = 0;        // of the whole object
 
     bool operator==(const Object&) const = default;
 };
@@ -91,8 +107,10 @@ public:
                                          std::string_view etag);
     [[nodiscard]] data::Result<void> remove(std::string_view name);
 
-    // Returns nothing if there is no such object, and an error if it is damaged.
-    [[nodiscard]] data::Result<std::optional<Object>> get(std::string_view name) const;
+    // Returns nothing if there is no such object, and an error if the part is damaged. Everything
+    // returned belongs to one version of the object.
+    [[nodiscard]] data::Result<std::optional<Object>> get(std::string_view name,
+                                                          Part part = FromTo{}) const;
 
     // Deletes the data files that hold no object any more, and forgets deleted names that no
     // restart could bring back. Also empties files that are mostly dead, by copying their objects
