@@ -42,6 +42,16 @@ struct BodyClaims {
 [[nodiscard]] std::expected<BodyClaims, boost::beast::http::status> body_claims(
     const RequestHead& request, Signed signature);
 
+// Room for an object of this size in chunks of at least 8 KiB, the smallest that S3 allows except for
+// the last. The size must be far from the largest number, or this overflows.
+[[nodiscard]] constexpr std::uint64_t room_for_chunks(std::uint64_t object_size) {
+    constexpr std::uint64_t kSmallestChunk = 8192;
+    constexpr std::uint64_t kAroundOneChunk = 128;  // the size, the signature and the line ends
+    constexpr std::uint64_t kTrailer = 1024;
+    // Besides the full chunks there can be a smaller one, and the final one of size 0.
+    return object_size + (object_size / kSmallestChunk + 2) * kAroundOneChunk + kTrailer;
+}
+
 // Returns the object, which is a part of the body, or the status to refuse the request with if any
 // claim is wrong. Chunks are joined in place, so this changes the body. It reads all of it, so it is
 // slow for a large one.

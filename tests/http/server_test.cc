@@ -1006,4 +1006,161 @@ TEST_F(ServerTest, UnknownChecksumIsRefused) {
               200U);
 }
 
+const std::map<std::string, std::optional<std::string>> kNoContentLength = {
+    {"transfer-encoding", "chunked"}};
+
+TEST_F(ServerTest, UploadWithoutContentLengthStoresOnlyTheObject) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    // The second has the smallest chunks that S3 allows.
+    const std::vector<std::vector<std::string>> objects = {
+        {}, {"hello", " world"}, std::vector<std::string>(64, std::string(8192, 'x'))};
+    for (const auto& format : kAllFormats) {
+        for (const auto& data : objects) {
+            std::string object;
+            for (const auto& part : data) object += part;
+            const auto put = chunked_upload(
+                "/bucket/x", {.format = format, .data = data, .headers = kNoContentLength});
+            for (const std::size_t size : {1U, 7U, 1000U, 1'000'000U}) {
+                if (size == 1 && object.size() > 1000) continue;  // slow, and the same as below
+                Client client(server->port());
+                const auto response = client.request(put.request.head() + http_chunks(put.body(), size));
+                ASSERT_TRUE(response);
+                EXPECT_EQ(response->status, 200U) << format << " " << object.size() << " " << size;
+                // On the same connection, so the server must have found the end of the body.
+                const auto got = client.request(get_request("/bucket/x"));
+                ASSERT_TRUE(got);
+                EXPECT_TRUE(got->body == object) << format << " " << object.size() << " " << size;
+                store->remove("bucket/x").value();
+            }
+        }
+        Client client(server->port());
+        const auto put = chunked_upload(
+            "/bucket/x", {.format = format, .data = {"hello"}, .headers = kNoContentLength});
+        for (const char byte : put.request.head() + http_chunks(put.body(), 10)) {
+            ASSERT_TRUE(client.send({&byte, 1}));
+        }
+        const auto response = client.receive();
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 200U) << format;
+        store->remove("bucket/x").value();
+    }
+}
+
+TEST_F(ServerTest, BodyWithoutAnySizeIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& hash : {content_hash("hello"), kUnsignedPayload}) {
+        for (const std::string encoding : {"chunked", "gzip, chunked"}) {
+            const auto put = sign({.method = "PUT",
+                                   .target = "/bucket/x",
+                                   .headers = {{"transfer-encoding", encoding},
+                                               {"x-amz-content-sha256", hash}}});
+            EXPECT_EQ(status_of(put.head() + http_chunks("hello", 5)), 411U) << hash << encoding;
+            EXPECT_FALSE(is_stored("bucket/x"));
+        }
+    }
+    // The size is known, but the server cannot undo the other encoding.
+    const auto zipped = chunked_upload(
+        "/bucket/x", {.data = {"hello"}, .headers = {{"transfer-encoding", "gzip, chunked"}}});
+    EXPECT_EQ(status_of(zipped.request.head() + http_chunks(zipped.body(), 100)), 411U);
+    EXPECT_FALSE(is_stored("bucket/x"));
+}
+
+TEST_F(ServerTest, BodyThatOutgrowsItsRoomIsRefusedWhileItArrives) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        const auto put = chunked_upload(
+            "/bucket/x", {.format = format, .data = {"hello"}, .headers = kNoContentLength});
+        // The body never ends, so a server that waits for the end would not answer.
+        for (const auto& rest : {http_chunk(std::string(100'000, 'x')),
+                                 http_chunks(std::string(100'000, 'x'), 100).substr(0, 90'000)}) {
+            Client client(server->port());
+            ASSERT_TRUE(client.send(put.request.head()));
+            client.send(rest);  // may fail, because the server may stop reading
+            const auto response = client.receive(2s);
+            ASSERT_TRUE(response) << format;
+            EXPECT_EQ(response->status, 400U) << format;
+        }
+        EXPECT_FALSE(is_stored("bucket/x")) << format;
+    }
+}
+
+TEST_F(ServerTest, UploadWithoutContentLengthReservesMemory) {
+    options.body_memory = 10'000;
+    ASSERT_NO_FATAL_FAILURE(start());
+    const std::string body(8'000, 'x');
+    const auto large = chunked_upload("/bucket/x", {.data = {body}, .headers = kNoContentLength});
+    const auto large_bytes = large.request.head() + http_chunks(large.body(), 1000);
+    {
+        Client first(server->port());
+        ASSERT_TRUE(first.send(large.request.head()));
+        ASSERT_TRUE(until([&] { return status_of(put_request("/bucket/probe", body)) == 503; }));
+        EXPECT_EQ(status_of(large_bytes), 503U);
+        EXPECT_FALSE(is_stored("bucket/x"));
+    }
+    // The first client left in the middle of its upload.
+    ASSERT_TRUE(until([&] { return status_of(put_request("/bucket/probe", body)) == 200; }));
+    EXPECT_FALSE(is_stored("bucket/x"));
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(status_of(large_bytes), 200U) << i;
+
+    const auto never_fits = [&](const std::string& size) {
+        const auto put = chunked_upload(
+            "/bucket/y", {.data = {"hello"},
+                          .headers = {{"transfer-encoding", "chunked"},
+                                      {"x-amz-decoded-content-length", size}}});
+        return status_of(put.request.head() + http_chunks(put.body(), 100));
+    };
+    for (const std::string size : {"10000", "10001", "18446744073709551615", "18446744073709550000"}) {
+        EXPECT_EQ(never_fits(size), 400U) << size;
+    }
+    // With room for the chunks added, this size overflows 64 bits and becomes a small number. Only
+    // the head is sent, so a server that reserves the small number would wait for the body.
+    Client overflow(server->port());
+    ASSERT_TRUE(overflow.send(
+        chunked_upload("/bucket/y", {.headers = {{"transfer-encoding", "chunked"},
+                                                 {"x-amz-decoded-content-length", "18162948011037096975"}}})
+            .request.head()));
+    const auto refused = overflow.receive(2s);
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, 400U);
+    EXPECT_FALSE(is_stored("bucket/y"));
+}
+
+TEST_F(ServerTest, TwoWaysToFindTheEndOfABodyAreRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        const auto put = chunked_upload(
+            "/bucket/x", {.format = format, .data = {"hello"}, .headers = kNoContentLength});
+        const auto body = http_chunks(put.body(), 100);
+        for (const bool length_first : {true, false}) {
+            const auto length = "content-length: " + std::to_string(body.size()) + "\r\n";
+            auto head = put.request.head();
+            head.insert(length_first ? head.find("\r\n") + 2 : head.size() - 2, length);
+            EXPECT_EQ(status_of(head + body), 400U) << format << " " << length_first;
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " " << length_first;
+        }
+    }
+}
+
+TEST_F(ServerTest, MalformedHttpChunksAreRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto put = chunked_upload("/bucket/x", {.data = {"hello"}, .headers = kNoContentLength});
+    const auto body = put.body();
+    const auto size = std::format("{:x}", body.size());
+    for (const auto& wrong :
+         {"zz\r\n" + body + "\r\n0\r\n\r\n", "-1\r\n" + body + "\r\n0\r\n\r\n",
+          "10000000000000000" + size + "\r\n" + body + "\r\n0\r\n\r\n",
+          size + "\r\n" + body + "xx0\r\n\r\n", "\r\n" + body + "\r\n0\r\n\r\n"}) {
+        EXPECT_EQ(status_of(put.request.head() + wrong), 400U) << wrong.substr(0, 20);
+        EXPECT_FALSE(is_stored("bucket/x")) << wrong.substr(0, 20);
+    }
+    {
+        // Everything has arrived except HTTP's own last chunk.
+        Client client(server->port());
+        ASSERT_TRUE(client.send(put.request.head() + http_chunk(body)));
+        EXPECT_FALSE(client.receive(200ms));
+    }
+    EXPECT_EQ(status_of(put_request("/bucket/y", "hello")), 200U);
+    EXPECT_FALSE(is_stored("bucket/x"));
+}
+
 }  // namespace

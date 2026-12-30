@@ -184,13 +184,26 @@ private:
             co_return Reply{status::ok, std::move(**object)};
         }
         if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
-        const auto size = parser.content_length();
+        auto size = parser.content_length();
+        // Without a Content-Length, HTTP sends the body in chunks of its own, which the parser
+        // removes. The client must still say how large the object is, so that its memory can be
+        // reserved before it arrives.
+        const bool http_chunks =
+            !size && beast::iequals(values_of(request, "transfer-encoding").value_or(""), "chunked");
+        if (http_chunks && claims->chunks) {
+            const auto object_size = claims->chunks->object_size;
+            if (object_size > options_.body_memory) co_return Reply{status::bad_request};
+            size = room_for_chunks(object_size);
+            parser.body_limit(size);
+        }
         if (!size) co_return Reply{status::length_required};
         if (*size > options_.body_memory) co_return Reply{status::bad_request};
         if (*size > options_.body_memory - body_memory_used_) {
             co_return Reply{status::service_unavailable};
         }
         const Reservation reservation(body_memory_used_, *size);
+        // At once, because a vector that grows step by step can take twice the memory it needs.
+        parser.get().body().reserve(*size);
         parser.eager(true);
         const auto body = co_await receive(connection, parser, [&] { return parser.is_done(); });
         if (body == Received::disconnected) co_return std::nullopt;

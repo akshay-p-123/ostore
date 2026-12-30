@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <format>
 #include <map>
@@ -53,12 +54,15 @@ struct Upload {
     std::string trailer_signature = {};  // the same
     std::string end = "\r\n";
 
+    std::string body() const {
+        std::string all;
+        for (const auto& chunk : chunks) all += chunk;
+        return all + trailer + trailer_signature + end;
+    }
     // Call this after any change to the parts. Content-Length always fits the body.
     std::string bytes() const {
         auto whole = request;
-        whole.body.clear();
-        for (const auto& chunk : chunks) whole.body += chunk;
-        whole.body += trailer + trailer_signature + end;
+        whole.body = body();
         return whole.bytes();
     }
 };
@@ -71,6 +75,19 @@ struct UploadOptions {
     std::string trailer_end = "\r\n";
     std::map<std::string, std::optional<std::string>> headers = {};  // no value: leave it out
 };
+
+// HTTP has chunks of its own, for a body whose size is not known when it starts. They say nothing
+// about the object, and can hold anything, including parts of the chunks above.
+inline std::string http_chunk(std::string_view data) {
+    return std::format("{:x}\r\n{}\r\n", data.size(), data);
+}
+inline std::string http_chunks(std::string_view body, std::size_t size) {
+    std::string all;
+    for (; !body.empty(); body.remove_prefix(std::min(size, body.size()))) {
+        all += http_chunk(body.substr(0, size));
+    }
+    return all + "0\r\n\r\n";
+}
 
 inline Upload chunked_upload(const std::string& target, const UploadOptions& options) {
     std::string object;
