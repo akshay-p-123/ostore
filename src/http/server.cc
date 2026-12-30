@@ -133,7 +133,10 @@ struct Reply {
 class Server::Impl {
 public:
     Impl(store::ObjectStore& store, const Options& options)
-        : store_(store), options_(options), workers_(options.workers) {
+        : store_(store),
+          options_(options),
+          put_workers_(options.put_workers),
+          get_workers_(options.get_workers) {
         const tcp::endpoint endpoint(asio::ip::make_address(options.address), options.port);
         acceptor_.open(endpoint.protocol());
         acceptor_.set_option(tcp::acceptor::reuse_address(true));
@@ -152,7 +155,8 @@ public:
             }
         });
         thread_.join();  // returns once every connection has ended
-        workers_.join();
+        put_workers_.join();
+        get_workers_.join();
     }
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
@@ -225,7 +229,7 @@ private:
             const auto if_range = values_of(request, "if-range");
             const auto only_if = if_range ? parse_if_range(*if_range) : std::nullopt;
             if (if_range && !only_if) part.reset();
-            auto object = co_await on_worker([&] {
+            auto object = co_await on_worker(get_workers_, [&] {
                 return store_.get(*name, part.value_or(store::FromTo{}), only_if);
             }); //like in typescript
             if (!object) co_return Reply{status_for(object.error())};
@@ -270,7 +274,7 @@ private:
 
         connection.answering = true;
         connection.stream.expires_never();
-        auto reply = co_await on_worker([&] {
+        auto reply = co_await on_worker(put_workers_, [&] {
             const auto object =
                 open_body(std::as_writable_bytes(std::span(parser.get().body())), *claims);
             if (!object) return Reply{object.error()};
@@ -337,20 +341,22 @@ private:
         }
     }
 
-    // Runs this on a worker, while the event loop goes on with other connections. The caller is
-    // paused until it is done, even if the client leaves, so it may use the caller's variables.
+    // Runs this on one of these workers, while the event loop goes on with other connections. The
+    // caller is paused until it is done, even if the client leaves, so it may use the caller's
+    // variables.
     template <typename Work>
-    asio::awaitable<std::invoke_result_t<Work>> on_worker(Work work) {
+    asio::awaitable<std::invoke_result_t<Work>> on_worker(asio::thread_pool& workers, Work work) {
         using Value = std::invoke_result_t<Work>;
         co_return co_await asio::co_spawn( //puts job in worker queue
-            workers_, [&work]() -> asio::awaitable<Value> { co_return work(); }, //free worker does the task (co_awaited)
+            workers, [&work]() -> asio::awaitable<Value> { co_return work(); }, //free worker does the task (co_awaited)
             asio::use_awaitable); //co_return gives the result to answer
     }
 
     store::ObjectStore& store_;
     const Options options_;
     std::uint16_t port_ = 0;
-    asio::thread_pool workers_;
+    asio::thread_pool put_workers_;
+    asio::thread_pool get_workers_;
     asio::io_context events_{1};
     tcp::acceptor acceptor_{events_};
     // Only used by the thread that runs the connections.

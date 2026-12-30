@@ -47,6 +47,16 @@ public:
         std::lock_guard lock(mutex_);
         failing_offset_ = offset;
     }
+    // Reads wait until release_reads().
+    void pause_reads() {
+        std::lock_guard lock(mutex_);
+        reads_are_paused_ = true;
+    }
+    void release_reads() {
+        std::lock_guard lock(mutex_);
+        reads_are_paused_ = false;
+        changed_.notify_all();
+    }
     // Every read that includes this byte fails, as with a bad sector.
     void fail_reads_of(std::uint64_t offset) {
         std::lock_guard lock(mutex_);
@@ -66,6 +76,10 @@ public:
     std::uint64_t flushes_started() const {
         std::lock_guard lock(mutex_);
         return flushes_;
+    }
+    std::uint64_t reads_waiting() const {
+        std::lock_guard lock(mutex_);
+        return reads_waiting_;
     }
     bool write_is_paused() const {
         std::lock_guard lock(mutex_);
@@ -106,6 +120,8 @@ private:
     std::uint64_t paused_offset_ = kNever;
     std::uint64_t failing_offset_ = kNever;
     std::uint64_t unreadable_offset_ = kNever;
+    std::uint64_t reads_waiting_ = 0;
+    bool reads_are_paused_ = false;
     bool write_is_paused_ = false;
 };
 
@@ -130,7 +146,10 @@ public:
 
     ostore::data::Result<std::vector<std::byte>> read(std::uint64_t offset,
                                                       std::size_t size) override {
-        std::lock_guard lock(disk_.mutex_);
+        std::unique_lock lock(disk_.mutex_);
+        ++disk_.reads_waiting_;
+        disk_.changed_.wait(lock, [&] { return !disk_.reads_are_paused_; });
+        --disk_.reads_waiting_;
         if (offset + size > disk_.cached_.size()) {
             return std::unexpected(
                 ostore::data::Error{ostore::data::ErrorCode::corrupt, "file ends too early"});

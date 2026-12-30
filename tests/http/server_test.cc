@@ -170,6 +170,7 @@ protected:
     }
     void TearDown() override {
         disk.allow_flushes(SimulatedDisk::kNever);
+        disk.release_reads();
         server.reset();
         store.reset();
         if (!directory.empty()) fs::remove_all(directory);
@@ -208,6 +209,18 @@ protected:
         const auto before = disk.flushes_started();
         ASSERT_TRUE(client.send(put_request(path, body)));
         ASSERT_TRUE(until([&] { return disk.flushes_started() > before; }));
+    }
+
+    // Sends a GET, and returns once the store is waiting for the disk.
+    void get_until_read(Client& client, const std::string& path) {
+        ASSERT_TRUE(client.send(get_request(path)));
+        ASSERT_TRUE(until([&] { return disk.reads_waiting() > 0; }));
+    }
+    void expect_response(Client& client, const std::string& body) {
+        const auto response = client.receive();
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 200U);
+        EXPECT_EQ(response->body, body);
     }
 
     fs::path directory;
@@ -310,6 +323,45 @@ TEST_F(ServerTest, GetIsAnsweredWhileAPutWaitsForTheDisk) {
     const auto response = writer.receive();
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 200U);
+}
+
+TEST_F(ServerTest, GetIsAnsweredWhileEveryPutWorkerWaits) {
+    options.put_workers = 1;
+    options.get_workers = 1;
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello")), 200U);
+    pause_flushes();
+    Client running(server->port()), queued(server->port());
+    ASSERT_NO_FATAL_FAILURE(put_until_flush(running, "/bucket/y", "first"));
+    ASSERT_TRUE(queued.send(put_request("/bucket/z", "second")));
+    std::this_thread::sleep_for(50ms);  // lets it reach the queue
+    const auto got = Client(server->port()).request(get_request("/bucket/x"));
+    EXPECT_TRUE(got && got->status == 200 && got->body == "hello");
+
+    release_flushes();
+    expect_response(running, "");
+    expect_response(queued, "");
+    EXPECT_TRUE(is_stored("bucket/y"));
+    EXPECT_TRUE(is_stored("bucket/z"));
+}
+
+TEST_F(ServerTest, PutIsAnsweredWhileEveryGetWorkerWaits) {
+    options.put_workers = 1;
+    options.get_workers = 1;
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello")), 200U);
+    ASSERT_EQ(status_of(put_request("/bucket/y", "world")), 200U);
+    disk.pause_reads();
+    Client running(server->port()), queued(server->port());
+    ASSERT_NO_FATAL_FAILURE(get_until_read(running, "/bucket/x"));
+    ASSERT_TRUE(queued.send(get_request("/bucket/y")));
+    std::this_thread::sleep_for(50ms);  // lets it reach the queue
+    EXPECT_EQ(status_of(put_request("/bucket/z", "new")), 200U);
+
+    disk.release_reads();
+    expect_response(running, "hello");
+    expect_response(queued, "world");
+    EXPECT_TRUE(is_stored("bucket/z"));
 }
 
 TEST_F(ServerTest, SuccessIsSentOnlyAfterTheObjectIsSaved) {
@@ -435,6 +487,27 @@ TEST_F(ServerTest, StoppingFinishesPutsThatAreRunning) {
     EXPECT_EQ(response->status, 200U);
     EXPECT_EQ(stopped.wait_for(10s), std::future_status::ready);
     EXPECT_TRUE(store->get("bucket/x").value().has_value());
+}
+
+TEST_F(ServerTest, StoppingFinishesPutsAndGetsThatAreRunning) {
+    options.put_workers = 2;
+    options.get_workers = 2;
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello")), 200U);
+    pause_flushes();
+    disk.pause_reads();
+    Client putter(server->port()), getter(server->port());
+    ASSERT_NO_FATAL_FAILURE(put_until_flush(putter, "/bucket/y", "world"));
+    ASSERT_NO_FATAL_FAILURE(get_until_read(getter, "/bucket/x"));
+    auto stopped = std::async(std::launch::async, [&] { server.reset(); });
+    EXPECT_EQ(stopped.wait_for(200ms), std::future_status::timeout);
+    disk.release_reads();
+    expect_response(getter, "hello");
+    EXPECT_EQ(stopped.wait_for(200ms), std::future_status::timeout);
+    release_flushes();
+    expect_response(putter, "");
+    EXPECT_EQ(stopped.wait_for(10s), std::future_status::ready);
+    EXPECT_TRUE(is_stored("bucket/y"));
 }
 
 // The names cover spaces, "%", other characters that need escaping, and other languages.

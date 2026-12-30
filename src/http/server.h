@@ -21,7 +21,10 @@ public:
         // The only key that requests may be signed with. There is no default.
         std::string access_key_id;
         std::string secret_access_key;
-        std::size_t workers = 64;  // threads that wait for the store
+        // Threads that wait for the store. PUTs and GETs have their own, so that a slow disk cannot
+        // make either use up the threads of the other.
+        std::size_t put_workers = 64;
+        std::size_t get_workers = 64;
         // The most that request bodies may use together. A request counts with the size it
         // announces, from before its body is read until the store is done with it.
         std::uint64_t body_memory = std::uint64_t{1} << 30;
