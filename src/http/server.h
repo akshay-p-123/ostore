@@ -11,13 +11,16 @@
 
 namespace ostore::http {
 
-// Serves the objects of a store over HTTP: PUT and GET of /<name>. It does not check who sends a
-// request, so only programs on the same machine may reach it.
+// Serves the objects of a store over HTTP: PUT and GET of /<name>. Every request must be
+// signed with the server's key. Nothing is encrypted, so others on the network can read the objects.
 class Server {
 public:
     struct Options {
         std::string address = "127.0.0.1";
         std::uint16_t port = 0;    // 0 means any free port
+        // The only key that requests may be signed with. There is no default.
+        std::string access_key_id;
+        std::string secret_access_key;
         std::size_t workers = 64;  // threads that wait for the store
         // The most that request bodies may use together. A request counts with the size it
         // announces, from before its body is read until the store is done with it.

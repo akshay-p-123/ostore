@@ -8,15 +8,19 @@
 
 #include <boost/beast/http.hpp>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <map>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "../data/simulated_file.h"
+#include "signed_request.h"
 #include "store/object_store.h"
 
 namespace {
@@ -38,15 +42,19 @@ bool until(const std::function<bool()>& condition) {
     return true;
 }
 
+// The head of a signed PUT whose body comes later, so its hash is not signed.
 std::string put_head(const std::string& path, std::size_t size) {
-    return "PUT " + path + " HTTP/1.1\r\nHost: test\r\nContent-Length: " + std::to_string(size) +
-           "\r\n\r\n";
+    return sign({.method = "PUT",
+                 .target = path,
+                 .headers = {{"x-amz-content-sha256", kUnsignedPayload}},
+                 .announced_size = size})
+        .head();
 }
 std::string put_request(const std::string& path, const std::string& body) {
-    return put_head(path, body.size()) + body;
+    return sign({.method = "PUT", .target = path, .body = body}).bytes();
 }
 std::string get_request(const std::string& path) {
-    return "GET " + path + " HTTP/1.1\r\nHost: test\r\n\r\n";
+    return sign({.method = "GET", .target = path}).bytes();
 }
 
 struct Response {
@@ -149,6 +157,8 @@ protected:
         auto opened = ObjectStore::open(directory, system);
         ASSERT_TRUE(opened) << opened.error().message;
         store = std::move(*opened);
+        options.access_key_id = kKeyId;
+        options.secret_access_key = kSecret;
     }
     void TearDown() override {
         disk.allow_flushes(SimulatedDisk::kNever);
@@ -167,6 +177,21 @@ protected:
     unsigned status_of(const std::string& request) {
         const auto response = Client(server->port()).request(request);
         return response ? response->status : 0;
+    }
+    bool is_stored(const std::string& name) { return store->get(name).value().has_value(); }
+    // Runs curl, which signs requests with its own code. Returns the status.
+    std::string curl(const std::string& arguments, const std::string& target) {
+        const auto out = (directory / "curl-status").string();
+        const auto command = "curl -sS --max-time 10 -o '" + (directory / "curl-body").string() +
+                             "' -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 --user '" +
+                             kKeyId + ":" + kSecret + "' " + arguments + " 'http://127.0.0.1:" +
+                             std::to_string(server->port()) + target + "' > '" + out + "'";
+        if (std::system(command.c_str()) != 0) return "curl failed";
+        return contents(out);
+    }
+    static std::string contents(const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(file), {}};
     }
     void pause_flushes() { disk.allow_flushes(disk.flushes_started()); }
     void release_flushes() { disk.allow_flushes(SimulatedDisk::kNever); }
@@ -212,12 +237,19 @@ TEST_F(ServerTest, EscapedCharactersInANameAreDecoded) {
 TEST_F(ServerTest, RequestsThatAreNotSupportedYetAreRefused) {
     ASSERT_NO_FATAL_FAILURE(start());
     EXPECT_EQ(status_of(put_request("/bucket/x?partNumber=1&uploadId=2", "hello")), 501U);
-    EXPECT_EQ(status_of("PUT /bucket/x HTTP/1.1\r\nHost: test\r\nContent-Encoding: aws-chunked\r\n"
-                        "Content-Length: 5\r\n\r\nhello"),
+    EXPECT_EQ(status_of(sign({.method = "PUT",
+                              .target = "/bucket/x",
+                              .headers = {{"content-encoding", "aws-chunked"}},
+                              .body = "hello"})
+                            .bytes()),
               501U);
-    EXPECT_EQ(status_of("DELETE /bucket/x HTTP/1.1\r\nHost: test\r\n\r\n"), 501U);
-    EXPECT_EQ(status_of("PUT /bucket/x HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n"
-                        "5\r\nhello\r\n0\r\n\r\n"),
+    EXPECT_EQ(status_of(sign({.method = "DELETE", .target = "/bucket/x"}).bytes()), 501U);
+    EXPECT_EQ(status_of(sign({.method = "PUT",
+                              .target = "/bucket/x",
+                              .headers = {{"transfer-encoding", "chunked"},
+                                          {"x-amz-content-sha256", kUnsignedPayload}},
+                              .body = "5\r\nhello\r\n0\r\n\r\n"})
+                            .bytes()),
               411U);
     EXPECT_EQ(status_of("nonsense\r\n\r\n"), 400U);
     EXPECT_EQ(status_of(get_request("/bucket/x")), 404U);
@@ -395,6 +427,270 @@ TEST_F(ServerTest, StoppingFinishesPutsThatAreRunning) {
     EXPECT_EQ(response->status, 200U);
     EXPECT_EQ(stopped.wait_for(10s), std::future_status::ready);
     EXPECT_TRUE(store->get("bucket/x").value().has_value());
+}
+
+// The names cover spaces, "%", other characters that need escaping, and other languages.
+const std::vector<std::string> kUnusualNames = {"a b", "100%", "a+b=c&d", "~a_b-c.d", "日本語/é"};
+
+TEST_F(ServerTest, RequestsSignedByCurlAreAccepted) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto file = (directory / "curl-upload").string();
+    std::ofstream(file) << "hello";
+    // curl signs the hash of the body here, and UNSIGNED-PAYLOAD with -T.
+    EXPECT_EQ(curl("-X PUT --data-binary '@" + file + "'", "/bucket/hashed"), "200");
+    EXPECT_EQ(curl("-T '" + file + "'", "/bucket/unsigned"), "200");
+    for (const std::string name : {"hashed", "unsigned"}) {
+        EXPECT_EQ(curl("", "/bucket/" + name), "200");
+        EXPECT_EQ(contents(directory / "curl-body"), "hello");
+    }
+    for (const auto& name : kUnusualNames) {
+        EXPECT_EQ(curl("-T '" + file + "'", "/bucket/" + escape(name)), "200") << name;
+        EXPECT_TRUE(is_stored("bucket/" + name)) << name;
+    }
+    // Queries are not supported yet, but this one is signed correctly.
+    EXPECT_EQ(curl("", "/bucket/x?b=2&a=1"), "501");
+}
+
+TEST_F(ServerTest, RequestsWithoutASignatureAreRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    EXPECT_EQ(status_of("PUT /bucket/x HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n\r\nhello"), 403U);
+    EXPECT_FALSE(is_stored("bucket/x"));
+    ASSERT_EQ(status_of(put_request("/bucket/y", "hello")), 200U);
+    EXPECT_EQ(status_of("GET /bucket/y HTTP/1.1\r\nHost: test\r\n\r\n"), 403U);
+}
+
+TEST_F(ServerTest, UnknownKeyOrWrongSecretIsRefusedWithoutShowingTheSecret) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& signing : {Signing{.key_id = "other"}, Signing{.secret = "other"}}) {
+        const auto put = sign({.method = "PUT", .target = "/bucket/x", .body = "hello"}, signing);
+        const auto response = Client(server->port()).request(put.bytes());
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 403U);
+        EXPECT_FALSE(response->body.contains(kSecret));
+        EXPECT_FALSE(is_stored("bucket/x"));
+        EXPECT_EQ(status_of(sign({.method = "GET", .target = "/bucket/x"}, signing).bytes()), 403U);
+    }
+}
+
+TEST_F(ServerTest, ChangingARequestAfterSigningIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/y", "hello")), 200U);
+    const Request plain{.method = "PUT",
+                        .target = "/bucket/x",
+                        .headers = {{"content-type", "text/plain"}, {"x-amz-meta-a", "1"}},
+                        .body = "new"};
+    ASSERT_EQ(status_of(sign(plain).bytes()), 200U);
+
+    auto path = sign(plain);
+    path.target = "/bucket/y";
+    EXPECT_EQ(status_of(path.bytes()), 403U);
+    auto amz_header = sign(plain);
+    amz_header.headers["x-amz-meta-a"] = "2";
+    EXPECT_EQ(status_of(amz_header.bytes()), 403U);
+    auto second_value = sign(plain);
+    second_value.more_lines = "x-amz-meta-a: 2\r\n";
+    EXPECT_EQ(status_of(second_value.bytes()), 403U);
+    auto other_header = sign(plain);
+    other_header.headers["content-type"] = "text/html";
+    EXPECT_EQ(status_of(other_header.bytes()), 403U);
+    auto method = sign({.method = "GET", .target = "/bucket/y"});
+    method.method = "PUT";
+    EXPECT_EQ(status_of(method.bytes()), 403U);
+    auto query = sign({.method = "GET", .target = "/bucket/y?a=1"});
+    query.target = "/bucket/y?a=2";
+    EXPECT_EQ(status_of(query.bytes()), 403U);
+    query.target = "/bucket/y";
+    EXPECT_EQ(status_of(query.bytes()), 403U);
+
+    const auto stored = Client(server->port()).request(get_request("/bucket/y"));
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(stored->body, "hello");
+}
+
+TEST_F(ServerTest, BodyThatDoesNotMatchItsSignedHashIsNotStored) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto put = sign({.method = "PUT", .target = "/bucket/x", .body = "hello"});
+    put.body = "jello";
+    const auto status = status_of(put.bytes());
+    EXPECT_TRUE(status >= 400 && status < 500) << status;
+    EXPECT_FALSE(is_stored("bucket/x"));
+}
+
+TEST_F(ServerTest, RequestsSignedTooFarFromNowAreRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const Request put{.method = "PUT", .target = "/bucket/x", .body = "hello"};
+    // One minute away from the limit of 15, so that a slow test does not cross it.
+    for (const auto error : {-16min, 16min}) {
+        EXPECT_EQ(status_of(sign(put, {.clock_error = error}).bytes()), 403U) << error.count();
+        EXPECT_FALSE(is_stored("bucket/x"));
+    }
+    for (const auto error : {-14min, 14min}) {
+        EXPECT_EQ(status_of(sign(put, {.clock_error = error}).bytes()), 200U) << error.count();
+    }
+}
+
+TEST_F(ServerTest, HeadersThatMustBeSignedAreRefusedWithoutIt) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const Request put{.method = "PUT",
+                      .target = "/bucket/x",
+                      .headers = {{"x-amz-meta-a", "1"}},
+                      .body = "hello"};
+    for (const std::string name : {"host", "x-amz-meta-a", "x-amz-content-sha256", "x-amz-date"}) {
+        const auto status = status_of(sign(put, {.leave_out = {name}}).bytes());
+        EXPECT_TRUE(status >= 400 && status < 500) << name << " " << status;
+        EXPECT_FALSE(is_stored("bucket/x"));
+    }
+    EXPECT_EQ(status_of(sign(put).bytes()), 200U);
+}
+
+TEST_F(ServerTest, RefusedPutTakesNoMemory) {
+    options.body_memory = 10'000;
+    ASSERT_NO_FATAL_FAILURE(start());
+    const std::string body(8'000, 'x');
+    Client refused(server->port());
+    // Only announced. A server that waits for the body first would not answer.
+    const auto head = sign({.method = "PUT", .target = "/bucket/x", .announced_size = body.size()},
+                           {.secret = "other"});
+    ASSERT_TRUE(refused.send(head.head()));
+    const auto response = refused.receive(2s);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 403U);
+    EXPECT_EQ(status_of(put_request("/bucket/y", body)), 200U);
+}
+
+TEST_F(ServerTest, UnusualNamesAndQueriesInAnyOrderAreAccepted) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& name : kUnusualNames) {
+        EXPECT_EQ(status_of(put_request("/bucket/" + escape(name), "hello")), 200U) << name;
+        EXPECT_TRUE(is_stored("bucket/" + name)) << name;
+        EXPECT_EQ(status_of(get_request("/bucket/" + escape(name))), 200U) << name;
+    }
+    // Queries are not supported yet, but a wrong signature would give a 403.
+    for (const std::string query : {"a=1&b=2", "b=2&a=1", "b&a=", "a=2&a=1", "a=x%20y%2Fz"}) {
+        EXPECT_EQ(status_of(get_request("/bucket/x?" + query)), 501U) << query;
+    }
+}
+
+TEST_F(ServerTest, ExtraSpacesInAHeaderValueDoNotChangeTheSignature) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto put = sign({.method = "PUT",
+                     .target = "/bucket/x",
+                     .headers = {{"x-amz-meta-a", "one two"}},
+                     .body = "hello"});
+    put.headers["x-amz-meta-a"] = "  one   two ";
+    EXPECT_EQ(status_of(put.bytes()), 200U);
+    put.headers["x-amz-meta-a"] = "onetwo";
+    EXPECT_EQ(status_of(put.bytes()), 403U);
+}
+
+TEST_F(ServerTest, MalformedAuthorizationIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto get = sign({.method = "GET", .target = "/bucket/x"});
+    const auto valid = get.headers["authorization"];
+    ASSERT_EQ(status_of(get.bytes()), 404U);
+    const auto with = [&](const std::string& value) {
+        get.headers["authorization"] = value;
+        return status_of(get.bytes());
+    };
+    for (std::size_t size = 1; size < valid.size(); ++size) {
+        EXPECT_EQ(with(valid.substr(0, size)), 400U) << valid.substr(0, size);
+    }
+    const auto replaced = [&](const std::string& from, const std::string& to) {
+        auto value = valid;
+        return value.replace(value.find(from), from.size(), to);
+    };
+    const auto signature = valid.substr(valid.size() - 64);
+    for (const auto& value :
+         {std::string("Basic dGVzdDp0ZXN0"), replaced("AWS4-HMAC-SHA256", "AWS4-HMAC-SHA1"),
+          replaced("/s3/", "/"), replaced("/s3/", "/ec2/"), replaced("aws4_request", "other"),
+          replaced("Credential=", "Other="), replaced("SignedHeaders=host;", "SignedHeaders=;"),
+          replaced(signature, std::string(64, 'z')), valid + "0", valid + ", Signature=" + signature}) {
+        EXPECT_EQ(with(value), 400U) << value;
+    }
+    EXPECT_EQ(with(valid), 404U);
+}
+
+TEST_F(ServerTest, DoesNotStartWithoutAKey) {
+    options.access_key_id = "";
+    EXPECT_FALSE(Server::start(*store, options));
+    options.access_key_id = kKeyId;
+    options.secret_access_key = "";
+    EXPECT_FALSE(Server::start(*store, options));
+}
+
+TEST_F(ServerTest, BodyMayBeLeftOutOfTheSignature) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    EXPECT_EQ(status_of(sign({.method = "PUT",
+                              .target = "/bucket/x",
+                              .headers = {{"x-amz-content-sha256", kUnsignedPayload}},
+                              .body = "hello"})
+                            .bytes()),
+              200U);
+    const auto got = Client(server->port())
+                         .request(sign({.method = "GET",
+                                        .target = "/bucket/x",
+                                        .headers = {{"x-amz-content-sha256", kUnsignedPayload}}})
+                                      .bytes());
+    ASSERT_TRUE(got);
+    EXPECT_EQ(got->status, 200U);
+    EXPECT_EQ(got->body, "hello");
+}
+
+TEST_F(ServerTest, BodyThatDoesNotMatchItsMd5IsNotStored) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& hash : {content_hash("hello"), kUnsignedPayload}) {
+        for (const auto& signing : {Signing{}, Signing{.leave_out = {"content-md5"}}}) {
+            Request put{.method = "PUT",
+                        .target = "/bucket/wrong",
+                        .headers = {{"content-md5", content_md5("other")},
+                                    {"x-amz-content-sha256", hash}},
+                        .body = "hello"};
+            EXPECT_EQ(status_of(sign(put, signing).bytes()), 400U) << hash;
+            EXPECT_FALSE(is_stored("bucket/wrong"));
+            put.target = "/bucket/right";
+            put.headers["content-md5"] = content_md5("hello");
+            EXPECT_EQ(status_of(sign(put, signing).bytes()), 200U) << hash;
+        }
+    }
+}
+
+TEST_F(ServerTest, MalformedMd5IsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto valid = content_md5("hello");
+    for (const auto& md5 : {std::string(), std::string("not base64!"), base64(std::string(15, 'x')),
+                            base64(std::string(17, 'x')), valid.substr(0, 22), valid + "AAAA"}) {
+        const auto put = sign({.method = "PUT",
+                               .target = "/bucket/x",
+                               .headers = {{"content-md5", md5}},
+                               .body = "hello"});
+        EXPECT_EQ(status_of(put.bytes()), 400U) << md5;
+        EXPECT_FALSE(is_stored("bucket/x"));
+    }
+}
+
+TEST_F(ServerTest, MissingOrUnknownContentHashIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto valid = content_hash("hello");
+    for (const auto& hash :
+         {std::string("nonsense"), valid.substr(1), valid + "0", std::string(64, 'z'),
+          std::string("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")}) {
+        for (const std::string method : {"PUT", "GET"}) {
+            const auto request = sign({.method = method,
+                                       .target = "/bucket/x",
+                                       .headers = {{"x-amz-content-sha256", hash}},
+                                       .body = method == "PUT" ? "hello" : ""});
+            EXPECT_EQ(status_of(request.bytes()), 400U) << method << " " << hash;
+        }
+    }
+    for (const std::string method : {"PUT", "GET"}) {
+        auto request = sign({.method = method,
+                             .target = "/bucket/x",
+                             .body = method == "PUT" ? "hello" : ""},
+                            {.leave_out = {"x-amz-content-sha256"}});
+        request.headers.erase("x-amz-content-sha256");
+        EXPECT_EQ(status_of(request.bytes()), 400U) << method;
+    }
+    EXPECT_FALSE(is_stored("bucket/x"));
 }
 
 }  // namespace

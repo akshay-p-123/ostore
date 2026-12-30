@@ -12,7 +12,6 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
-#include <charconv>
 #include <exception>
 #include <expected>
 #include <optional>
@@ -23,6 +22,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "http/signature.h"
 
 namespace ostore::http {
 namespace {
@@ -46,23 +47,9 @@ std::expected<std::string, status> name_of(std::string_view target) {
     // What follows the "?" can ask for something else than the object.
     if (target.contains('?')) return std::unexpected(status::not_implemented);
     if (target.size() < 2 || target.front() != '/') return std::unexpected(status::bad_request);
-    std::string name;
-    for (std::size_t i = 1; i < target.size(); ++i) {
-        if (target[i] != '%') {
-            name.push_back(target[i]);
-            continue;
-        }
-        const auto digits = target.substr(i + 1, 2);
-        unsigned char byte = 0;
-        const auto end = digits.data() + digits.size();
-        const auto parsed = std::from_chars(digits.data(), end, byte, 16);
-        if (digits.size() != 2 || parsed.ec != std::errc() || parsed.ptr != end) {
-            return std::unexpected(status::bad_request);
-        }
-        name.push_back(static_cast<char>(byte));
-        i += 2;
-    }
-    return name;
+    auto name = unescape(target.substr(1));
+    if (!name) return std::unexpected(status::bad_request);
+    return std::move(*name);
 }
 
 status status_for(const data::Error& error) {
@@ -179,6 +166,10 @@ private:
         if (head == Received::malformed) co_return Reply{status::bad_request};
 
         const auto& request = parser.get();
+        const auto claims = check_signature(
+            request, Key{options_.access_key_id, options_.secret_access_key},
+            std::chrono::system_clock::now());
+        if (!claims) co_return Reply{claims.error()};
         const auto name = name_of(request.target());
         if (!name) co_return Reply{name.error()};
         if (request.method() == protocol::verb::get) {
@@ -208,10 +199,14 @@ private:
 
         connection.answering = true;
         connection.stream.expires_never();
-        const auto saved = co_await on_worker(
-            [&] { return store_.put(*name, std::as_bytes(std::span(request.body()))); });
+        const auto result = co_await on_worker([&] {
+            const auto bytes = std::as_bytes(std::span(request.body()));
+            if (!matches(bytes, *claims)) return status::bad_request;
+            const auto saved = store_.put(*name, bytes);
+            return saved ? status::ok : status_for(saved.error());
+        });
         parser.get().body() = {};  // free it before its reservation ends
-        co_return Reply{saved ? status::ok : status_for(saved.error())};
+        co_return Reply{result};
     }
 
     asio::awaitable<Received> receive(Connection& connection, Parser& parser, auto is_complete) {
@@ -293,6 +288,9 @@ std::uint16_t Server::port() const { return impl_->port(); }
 
 data::Result<std::unique_ptr<Server>> Server::start(store::ObjectStore& store,
                                                     const Options& options) {
+    if (options.access_key_id.empty() || options.secret_access_key.empty()) {
+        return std::unexpected(data::Error{ErrorCode::invalid, "start: the access key is missing"});
+    }
     try {
         return std::unique_ptr<Server>(new Server(std::make_unique<Impl>(store, options)));
     } catch (const std::exception& error) {
