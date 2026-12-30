@@ -399,6 +399,147 @@ TEST_F(ServerTest, PutThatDoesNotFitInMemoryIsRefusedUntilItDoes) {
     EXPECT_EQ(status_of(put_request("/bucket/large", std::string(10'001, 'x'))), 400U);
 }
 
+// In these tests, bodies may use 10,000 bytes, and one client has announced 8,000 of them.
+class MemoryWaitTest : public ServerTest {
+protected:
+    void start_with_full_memory(std::chrono::milliseconds memory_wait) {
+        options.body_memory = 10'000;
+        options.memory_wait = memory_wait;
+        ASSERT_NO_FATAL_FAILURE(start());
+        holder = std::make_unique<Client>(server->port());
+        ASSERT_NO_FATAL_FAILURE(send(*holder, put_head("/bucket/holder", large.size())));
+    }
+    // Returns once the server has most likely read it. The event loop has then gone round twice.
+    void send(Client& client, const std::string& bytes) {
+        ASSERT_TRUE(client.send(bytes));
+        for (int i = 0; i < 2; ++i) ASSERT_EQ(status_of(get_request("/bucket/unknown")), 404U);
+    }
+    void finish_holder() {
+        ASSERT_TRUE(holder->send(large));
+        expect_response(*holder, "");
+    }
+
+    const std::string large = std::string(8'000, 'x');
+    std::unique_ptr<Client> holder;
+};
+
+TEST_F(MemoryWaitTest, PutIsSavedOnceItsMemoryIsFree) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    Client waiting(server->port());
+    ASSERT_NO_FATAL_FAILURE(send(waiting, put_request("/bucket/x", large)));
+    EXPECT_FALSE(waiting.receive(100ms));
+    EXPECT_FALSE(is_stored("bucket/x"));
+    finish_holder();
+    expect_response(waiting, "");
+    EXPECT_TRUE(is_stored("bucket/x"));
+}
+
+TEST_F(MemoryWaitTest, OnlyAsManyWaitingPutsStartAsFit) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    Client first(server->port()), second(server->port());
+    // Without its body, the first one keeps its memory once it has started.
+    ASSERT_NO_FATAL_FAILURE(send(first, put_head("/bucket/first", large.size())));
+    ASSERT_NO_FATAL_FAILURE(send(second, put_request("/bucket/second", large)));
+    finish_holder();
+    EXPECT_FALSE(second.receive(200ms));
+    EXPECT_FALSE(is_stored("bucket/second"));
+    ASSERT_TRUE(first.send(large));
+    expect_response(first, "");
+    expect_response(second, "");
+}
+
+TEST_F(MemoryWaitTest, PutIsRefusedAtTheTimeLimit) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(500ms));
+    const auto began = std::chrono::steady_clock::now();
+    EXPECT_EQ(status_of(put_request("/bucket/x", large)), 503U);
+    const auto took = std::chrono::steady_clock::now() - began;
+    EXPECT_GE(took, 500ms);
+    EXPECT_LT(took, 3s);
+    finish_holder();
+    EXPECT_FALSE(is_stored("bucket/x"));
+}
+
+TEST_F(MemoryWaitTest, SmallPutDoesNotPassALargerOne) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    Client first(server->port()), second(server->port());
+    ASSERT_NO_FATAL_FAILURE(send(first, put_request("/bucket/large", large)));
+    ASSERT_NO_FATAL_FAILURE(send(second, put_request("/bucket/small", "would fit")));
+    EXPECT_FALSE(second.receive(100ms));
+    EXPECT_FALSE(is_stored("bucket/small"));
+    finish_holder();
+    expect_response(first, "");
+    expect_response(second, "");
+}
+
+TEST_F(MemoryWaitTest, RefusedPutMakesWayForThoseBehindIt) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(1s));
+    Client first(server->port()), second(server->port());
+    ASSERT_NO_FATAL_FAILURE(send(first, put_request("/bucket/large", large)));
+    std::this_thread::sleep_for(500ms);
+    ASSERT_NO_FATAL_FAILURE(send(second, put_request("/bucket/small", "fits")));
+    EXPECT_FALSE(second.receive(100ms));
+    const auto refused = first.receive();
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, 503U);
+    // The holder still has its memory, so this starts only because the first one left.
+    expect_response(second, "");
+}
+
+TEST_F(MemoryWaitTest, ClientThatLeavesWhileItWaitsKeepsNoMemory) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    Client leaving(server->port()), next(server->port());
+    ASSERT_NO_FATAL_FAILURE(send(leaving, put_head("/bucket/leaving", large.size())));
+    leaving.close();
+    ASSERT_NO_FATAL_FAILURE(send(next, put_request("/bucket/next", large)));
+    EXPECT_FALSE(next.receive(100ms));
+    finish_holder();
+    expect_response(next, "");
+    // Needs all of the memory.
+    EXPECT_EQ(status_of(put_request("/bucket/all", std::string(10'000, 'x'))), 200U);
+    EXPECT_FALSE(is_stored("bucket/leaving"));
+}
+
+TEST_F(MemoryWaitTest, GetsAreAnsweredWhilePutsWait) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    ASSERT_EQ(status_of(put_request("/bucket/saved", "hello")), 200U);
+    Client waiting(server->port());
+    ASSERT_NO_FATAL_FAILURE(send(waiting, put_request("/bucket/x", large)));
+    EXPECT_EQ(status_of(get_request("/bucket/saved")), 200U);
+    EXPECT_FALSE(waiting.receive(100ms));
+    finish_holder();
+    expect_response(waiting, "");
+}
+
+TEST_F(MemoryWaitTest, PutThatCanNeverFitIsRefusedAtOnce) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    const auto began = std::chrono::steady_clock::now();
+    EXPECT_EQ(status_of(put_request("/bucket/x", std::string(10'001, 'x'))), 400U);
+    EXPECT_LT(std::chrono::steady_clock::now() - began, 5s);
+}
+
+TEST_F(MemoryWaitTest, StoppingDoesNotWaitForPutsThatWait) {
+    options.body_memory = 10'000;
+    options.memory_wait = 60s;
+    ASSERT_NO_FATAL_FAILURE(start());
+    pause_flushes();
+    Client running(server->port()), waiting(server->port()), small(server->port());
+    ASSERT_NO_FATAL_FAILURE(put_until_flush(running, "/bucket/running", large));
+    ASSERT_NO_FATAL_FAILURE(send(waiting, put_request("/bucket/waiting", large)));
+    // Would fit as soon as the one before it leaves.
+    ASSERT_NO_FATAL_FAILURE(send(small, put_request("/bucket/small", "fits")));
+    auto stopped = std::async(std::launch::async, [&] { server.reset(); });
+    EXPECT_EQ(stopped.wait_for(200ms), std::future_status::timeout);
+    // Frees memory while the server stops, which must not start the waiting PUT.
+    release_flushes();
+    expect_response(running, "");
+    EXPECT_EQ(stopped.wait_for(10s), std::future_status::ready);
+    EXPECT_FALSE(waiting.receive());
+    EXPECT_FALSE(small.receive());
+    EXPECT_TRUE(is_stored("bucket/running"));
+    EXPECT_FALSE(is_stored("bucket/waiting"));
+    EXPECT_FALSE(is_stored("bucket/small"));
+}
+
 // More than the network holds, so the client is still sending when the server refuses.
 TEST_F(ServerTest, RefusedClientGetsTheReasonEvenWithALargeBody) {
     options.body_memory = 10'000;

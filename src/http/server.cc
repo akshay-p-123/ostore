@@ -18,6 +18,7 @@
 #include <expected>
 #include <format>
 #include <limits>
+#include <list>
 #include <optional>
 #include <set>
 #include <span>
@@ -97,16 +98,72 @@ status status_for(const data::Error& error) {
     return error.code == ErrorCode::invalid ? status::bad_request : status::internal_server_error;
 }
 
-// A part of the memory for request bodies, until it is destroyed.
+// The memory for request bodies. Whoever finds too little of it left waits in a queue. Only used by
+// the thread that runs the connections.
+class BodyMemory {
+public:
+    BodyMemory(asio::io_context& events, std::uint64_t limit) : events_(events), left_(limit) {}
+
+    // Returns whether the memory was taken. If so, it must be given back.
+    asio::awaitable<bool> take(std::uint64_t size, std::chrono::milliseconds longest_wait) {
+        // Those who wait already go first, even if this one would fit.
+        if (waiting_.empty() && size <= left_) {
+            left_ -= size;
+            co_return true;
+        }
+        Waiting self{size, asio::steady_timer(events_, longest_wait)};
+        waiting_.push_back(&self);
+        error_code ignored;
+        co_await self.wake.async_wait(redirect(ignored));
+        // Not decided by the timer, which may run out just after the memory was assigned.
+        if (self.has_memory) co_return true;
+        waiting_.remove(&self);
+        serve_queue();  // those behind it may fit
+        co_return false;
+    }
+    void give_back(std::uint64_t size) {
+        left_ += size;
+        serve_queue();
+    }
+    // Everyone who waits is refused now.
+    void stop_waiting() {
+        for (auto* waiting : waiting_) waiting->wake.cancel();
+        waiting_.clear();
+    }
+
+private:
+    struct Waiting {
+        std::uint64_t size;
+        asio::steady_timer wake;  // runs out at the time limit, or is cancelled earlier
+        bool has_memory = false;
+    };
+
+    void serve_queue() {
+        while (!waiting_.empty() && waiting_.front()->size <= left_) {
+            auto& next = *waiting_.front();
+            waiting_.pop_front();
+            // Taken here and not when it wakes up, so that nobody else can take it in between.
+            left_ -= next.size;
+            next.has_memory = true;
+            next.wake.cancel();
+        }
+    }
+
+    asio::io_context& events_;
+    std::uint64_t left_;
+    std::list<Waiting*> waiting_;  // in the order in which they arrived
+};
+
+// Gives back memory that was taken, when it is destroyed.
 class Reservation {
 public:
-    Reservation(std::uint64_t& used, std::uint64_t size) : used_(used), size_(size) { used_ += size_; }
-    ~Reservation() { used_ -= size_; }
+    Reservation(BodyMemory& memory, std::uint64_t size) : memory_(memory), size_(size) {}
+    ~Reservation() { memory_.give_back(size_); }
     Reservation(const Reservation&) = delete;
     Reservation& operator=(const Reservation&) = delete;
 
 private:
-    std::uint64_t& used_;
+    BodyMemory& memory_;
     std::uint64_t size_;
 };
 
@@ -150,6 +207,7 @@ public:
         asio::post(events_, [this] {
             stopping_ = true;
             acceptor_.close();
+            body_memory_.stop_waiting();
             for (auto* connection : connections_) {
                 if (!connection->answering) connection->stream.cancel();
             }
@@ -261,16 +319,21 @@ private:
         }
         if (!size) co_return Reply{status::length_required};
         if (*size > options_.body_memory) co_return Reply{status::bad_request};
-        if (*size > options_.body_memory - body_memory_used_) {
+        if (stopping_) co_return std::nullopt;
+        if (!co_await body_memory_.take(*size, options_.memory_wait)) {
+            if (stopping_) co_return std::nullopt;
             co_return Reply{status::service_unavailable};
         }
-        const Reservation reservation(body_memory_used_, *size);
+        const Reservation reservation(body_memory_, *size);
         // At once, because a vector that grows step by step can take twice the memory it needs.
         parser.get().body().reserve(*size);
         parser.eager(true);
         const auto body = co_await receive(connection, parser, [&] { return parser.is_done(); });
         if (body == Received::disconnected) co_return std::nullopt;
-        if (body == Received::malformed) co_return Reply{status::bad_request};
+        if (body == Received::malformed) {
+            parser.get().body() = {};  // free it before its reservation ends
+            co_return Reply{status::bad_request};
+        }
 
         connection.answering = true;
         connection.stream.expires_never();
@@ -361,7 +424,7 @@ private:
     tcp::acceptor acceptor_{events_};
     // Only used by the thread that runs the connections.
     std::set<Connection*> connections_;
-    std::uint64_t body_memory_used_ = 0;
+    BodyMemory body_memory_{events_, options_.body_memory};
     bool stopping_ = false;
     std::thread thread_;
 };

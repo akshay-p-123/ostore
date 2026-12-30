@@ -28,6 +28,9 @@ public:
         // The most that request bodies may use together. A request counts with the size it
         // announces, from before its body is read until the store is done with it.
         std::uint64_t body_memory = std::uint64_t{1} << 30;
+        // How long a PUT may wait for some of that memory before it is refused. This should be less
+        // than its client waits for an answer.
+        std::chrono::milliseconds memory_wait = std::chrono::milliseconds(500);
         // A client that sends or takes no bytes for this long is disconnected.
         std::chrono::milliseconds idle_limit = std::chrono::seconds(20);
     };
