@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "http/body.h"
+#include "http/digest.h"
 #include "http/signature.h"
 
 namespace ostore::http {
@@ -181,7 +182,7 @@ private:
             auto object = co_await on_worker([&] { return store_.get(*name); }); //like in typescript
             if (!object) co_return Reply{status_for(object.error())};
             if (!*object) co_return Reply{status::not_found};
-            co_return Reply{status::ok, std::move(**object)};
+            co_return Reply{status::ok, std::move((*object)->bytes)};
         }
         if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
         auto size = parser.content_length();
@@ -215,7 +216,7 @@ private:
             const auto object =
                 open_body(std::as_writable_bytes(std::span(parser.get().body())), *claims);
             if (!object) return object.error();
-            const auto saved = store_.put(*name, *object);
+            const auto saved = store_.put(*name, *object, hex(digest(EVP_md5(), object->data(), object->size())));
             return saved ? status::ok : status_for(saved.error());
         });
         parser.get().body() = {};  // free it before its reservation ends

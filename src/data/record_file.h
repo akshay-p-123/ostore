@@ -18,7 +18,8 @@ namespace ostore::data {
 struct Change {
     std::uint64_t number;
     std::string name;
-    bool removed = false;  // a DELETE, which has no bytes
+    std::string etag;      // identifies the object's content for clients, and is saved as it is
+    bool removed = false;  // a DELETE, which has no bytes and no ETag
 
     bool operator==(const Change&) const = default;
 };
@@ -30,6 +31,7 @@ public:
     // Every record starts at a multiple of this, so a scan can find the next one after damage.
     static constexpr std::uint64_t kAlignment = 4096;
     static constexpr std::size_t kMaxNameSize = 65535;
+    static constexpr std::size_t kMaxEtagSize = 255;
     // Each block of an object has its own checksum, so a part can be checked without the rest.
     static constexpr std::uint64_t kBlockSize = 4096;
 
@@ -51,7 +53,7 @@ public:
     [[nodiscard]] Result<std::vector<std::byte>> read(Range object, Range part) const;
 
     // How much of the file the record of such an object takes up.
-    [[nodiscard]] static std::uint64_t record_size(std::size_t name_size,
+    [[nodiscard]] static std::uint64_t record_size(std::size_t name_size, std::size_t etag_size,
                                                    std::uint64_t object_size);
     // The size of all records in the file, also of damaged and unfinished ones.
     [[nodiscard]] Result<std::uint64_t> records_size() const;

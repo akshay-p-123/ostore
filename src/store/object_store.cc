@@ -57,7 +57,7 @@ std::uint64_t random_id() {
 
 Entry entry_for(std::uint64_t file, const data::Change& change, Range range) {
     if (change.removed) return {change.number, std::nullopt};
-    return {change.number, Location{file, range}};
+    return {change.number, Location{file, range, change.etag}};
 }
 
 }  // namespace
@@ -228,7 +228,7 @@ Result<void> ObjectStore::restore_object(const std::string& name, const Entry& e
     // The bytes may be only in memory. If a flush of them failed before the program stopped, Linux
     // no longer tries to save them, and a later flush reports success without doing so. Only bytes
     // that this run has written and flushed itself are certain to be on the disk.
-    const auto& [file, range] = *entry.location;
+    const auto& [file, range, etag] = *entry.location;
     const auto bytes = files_.at(file).records->read(range, {0, range.size});
     if (!bytes) return std::unexpected(bytes.error());
     while (true) {
@@ -240,22 +240,23 @@ Result<void> ObjectStore::restore_object(const std::string& name, const Entry& e
         }
         copies_->copied.insert(name);
         // The copy keeps its number, because it is not a new change.
-        const auto copy = copies_->records->append({entry.change, name}, *bytes);
-        if (copy) return metadata_->save(name, {entry.change, Location{copies_->number, *copy}});
+        const auto copy = copies_->records->append({entry.change, name, etag}, *bytes);
+        if (copy) return metadata_->save(name, {entry.change, Location{copies_->number, *copy, etag}});
         if (copy.error().code != ErrorCode::full) return std::unexpected(copy.error());
         full_.push_back(copies_);
         copies_ = nullptr;
     }
 }
 
-Result<void> ObjectStore::put(std::string_view name, std::span<const std::byte> bytes) {
-    return change(name, false, bytes);
+Result<void> ObjectStore::put(std::string_view name, std::span<const std::byte> bytes,
+                              std::string_view etag) {
+    return change(name, false, bytes, etag);
 }
 
-Result<void> ObjectStore::remove(std::string_view name) { return change(name, true, {}); }
+Result<void> ObjectStore::remove(std::string_view name) { return change(name, true, {}, {}); }
 
 Result<void> ObjectStore::change(std::string_view name, bool removed,
-                                 std::span<const std::byte> bytes) {
+                                 std::span<const std::byte> bytes, std::string_view etag) {
     if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
     // One change to a name at a time. Otherwise the one with the lower number could be saved
     // last, and a restore would then choose the other.
@@ -268,7 +269,8 @@ Result<void> ObjectStore::change(std::string_view name, bool removed,
         changed_.wait(lock, [&] { return !replacing_; });
         DataFile& file = *current_;
         const auto number = file.number;
-        const data::Change change{++file.last_change, std::string(name), removed};
+        const data::Change change{++file.last_change, std::string(name), std::string(etag),
+                                  removed};
         ++file.changing;
         lock.unlock();
         result = append_and_save(change, bytes, file);
@@ -414,7 +416,8 @@ Result<void> ObjectStore::reclaim() {
         if (entry.location) {
             const auto file = live.find(entry.location->file);
             if (file == live.end()) return;
-            file->second += RecordFile::record_size(name.size(), entry.location->range.size);
+            file->second += RecordFile::record_size(
+                name.size(), entry.location->etag.size(), entry.location->range.size);
         } else if (file_of(entry.change) < first_unfinished && !unknown_copies_ &&
                    !copied.contains(name)) {
             deleted.emplace_back(name, entry);
@@ -521,7 +524,7 @@ Result<void> ObjectStore::move_object(const std::string& name, const Entry& entr
         ++file.changing;
         lock.unlock();
         // The copy keeps its number, because it is not a new change.
-        const auto range = file.records->append({entry.change, name}, bytes);
+        const auto range = file.records->append({entry.change, name, entry.location->etag}, bytes);
         lock.lock();
 
         Result<void> result;
@@ -534,7 +537,7 @@ Result<void> ObjectStore::move_object(const std::string& name, const Entry& entr
             if (!now) {
                 result = std::unexpected(now.error());
             } else if (*now == entry) {
-                result = metadata_->save(name, {entry.change, Location{file.number, *range}});
+                result = metadata_->save(name, {entry.change, Location{file.number, *range, entry.location->etag}});
             }
             lock.lock();
             locked_.erase(locked);
@@ -614,7 +617,7 @@ Result<void> ObjectStore::forget(std::span<const std::pair<std::string, Entry>> 
     return result;
 }
 
-Result<std::optional<std::vector<std::byte>>> ObjectStore::get(std::string_view name) const {
+Result<std::optional<Object>> ObjectStore::get(std::string_view name) const {
     if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
     std::optional<Entry> last;
     while (true) {
@@ -632,7 +635,7 @@ Result<std::optional<std::vector<std::byte>>> ObjectStore::get(std::string_view 
         if (file) {
             auto bytes = file->read(location.range, {0, location.range.size});
             if (!bytes) return std::unexpected(bytes.error());
-            return std::move(*bytes);
+            return Object{std::move(*bytes), location.etag};
         }
         // The file is deleted only after the name has changed, so look up the name again. If it
         // has not changed, the file is lost.

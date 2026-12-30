@@ -24,6 +24,7 @@ namespace ostore::metadata {
 struct Location {
     std::uint64_t file;  // the number of the data file
     data::Range range;
+    std::string etag;  // the same as in the record
 
     bool operator==(const Location&) const = default;
 };

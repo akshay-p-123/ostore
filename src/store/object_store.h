@@ -42,6 +42,13 @@ struct Problem {
     std::optional<std::string> name;  // if it could be read
 };
 
+struct Object {
+    std::vector<std::byte> bytes;
+    std::string etag;  // as given to the PUT of these bytes
+
+    bool operator==(const Object&) const = default;
+};
+
 // The objects on one node. Several threads may use it at the same time. While the disk is more than
 // 75% full, the store reclaims space by itself.
 class ObjectStore {
@@ -80,12 +87,12 @@ public:
 
     // Both return once the change is on permanent storage. After an error, the change may still
     // appear after a restart.
-    [[nodiscard]] data::Result<void> put(std::string_view name, std::span<const std::byte> bytes);
+    [[nodiscard]] data::Result<void> put(std::string_view name, std::span<const std::byte> bytes,
+                                         std::string_view etag);
     [[nodiscard]] data::Result<void> remove(std::string_view name);
 
     // Returns nothing if there is no such object, and an error if it is damaged.
-    [[nodiscard]] data::Result<std::optional<std::vector<std::byte>>> get(
-        std::string_view name) const;
+    [[nodiscard]] data::Result<std::optional<Object>> get(std::string_view name) const;
 
     // Deletes the data files that hold no object any more, and forgets deleted names that no
     // restart could bring back. Also empties files that are mostly dead, by copying their objects
@@ -113,7 +120,8 @@ private:
 
     ObjectStore(std::string directory, System system);
     [[nodiscard]] data::Result<void> change(std::string_view name, bool removed,
-                                            std::span<const std::byte> bytes);
+                                            std::span<const std::byte> bytes,
+                                            std::string_view etag);
     [[nodiscard]] data::Result<void> append_and_save(const data::Change& change,
                                                      std::span<const std::byte> bytes,
                                                      DataFile& file);

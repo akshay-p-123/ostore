@@ -16,11 +16,12 @@ using data::ErrorCode;
 using data::Result;
 
 // A saved entry is a format number, then the change number, then the location's file, offset and
-// size. A deleted name has no location. Numbers are lowest byte first.
-constexpr char kFormat = 2;
+// size, then the ETag up to the end. A deleted name has no location and no ETag. Numbers are lowest
+// byte first.
+constexpr char kFormat = 3;
 constexpr std::size_t kNumberSize = 8;
 constexpr std::size_t kDeletedSize = 1 + kNumberSize;
-constexpr std::size_t kLocatedSize = 1 + 4 * kNumberSize;
+constexpr std::size_t kLocatedSize = 1 + 4 * kNumberSize;  // without the ETag
 
 std::string encode(const Entry& entry) {
     std::string bytes(1, kFormat);
@@ -34,13 +35,14 @@ std::string encode(const Entry& entry) {
         append(entry.location->file);
         append(entry.location->range.offset);
         append(entry.location->range.size);
+        bytes += entry.location->etag;
     }
     return bytes;
 }
 
 std::optional<Entry> decode(std::string_view bytes) {
     const bool deleted = bytes.size() == kDeletedSize;
-    if ((!deleted && bytes.size() != kLocatedSize) || bytes[0] != kFormat) return std::nullopt;
+    if ((!deleted && bytes.size() < kLocatedSize) || bytes[0] != kFormat) return std::nullopt;
     const auto number = [&](std::size_t index) {
         std::uint64_t value = 0;
         for (std::size_t i = 0; i < kNumberSize; ++i) {
@@ -50,7 +52,7 @@ std::optional<Entry> decode(std::string_view bytes) {
         return value;
     };
     if (deleted) return Entry{number(0), std::nullopt};
-    return Entry{number(0), Location{number(1), {number(2), number(3)}}};
+    return Entry{number(0), Location{number(1), {number(2), number(3)}, std::string(bytes.substr(kLocatedSize))}};
 }
 
 // The first byte of a key says what it is for, so that no object name can be taken for another.
