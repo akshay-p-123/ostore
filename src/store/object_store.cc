@@ -628,7 +628,9 @@ Result<void> ObjectStore::forget(std::span<const std::pair<std::string, Entry>> 
     return result;
 }
 
-Result<std::optional<Object>> ObjectStore::get(std::string_view name, Part part) const {
+Result<std::optional<Object>> ObjectStore::get(
+    std::string_view name, Part part,
+    std::optional<std::string_view> only_if) const {
     if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
     std::optional<Entry> last;
     while (true) {
@@ -644,8 +646,10 @@ Result<std::optional<Object>> ObjectStore::get(std::string_view name, Part part)
             if (found != files_.end()) file = found->second.records;
         }
         if (file) {
-            // The size comes from the same lookup as the location, so both are of one version.
-            const auto wanted = range_of(part, location.range.size);
+            // The size and the ETag come from the same lookup as the location, so all three are of
+            // one version.
+            const bool as_expected = !only_if || *only_if == location.etag;
+            const auto wanted = range_of(as_expected ? part : FromTo{}, location.range.size);
             auto bytes = file->read(location.range, wanted);
             if (!bytes) return std::unexpected(bytes.error());
             return Object{std::move(*bytes), location.etag, wanted.offset, location.range.size};

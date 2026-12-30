@@ -1346,4 +1346,55 @@ TEST_F(ServerTest, DamagedBlockOfARangeIsNotSent) {
     EXPECT_EQ(second->headers.count("ETag"), 0U);
 }
 
+TEST_F(ServerTest, RangeIsIgnoredIfTheObjectIsNotTheOneTheClientHas) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello world")), 200U);
+    const std::string tag = "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"";
+    const auto get = [&](const std::string& range, const std::string& if_range) {
+        auto request = sign({.method = "GET", .target = "/bucket/x"});
+        if (!range.empty()) request.more_lines = "Range: " + range + "\r\n";
+        request.more_lines += "If-Range: " + if_range + "\r\n";
+        return client.request(request.bytes());
+    };
+    const auto part = get("bytes=5-", tag);
+    ASSERT_TRUE(part);
+    EXPECT_EQ(part->status, 206U);
+    EXPECT_EQ(part->body, " world");
+    EXPECT_EQ(part->header("Content-Range"), "bytes 5-10/11");
+    const auto outside = get("bytes=11-", tag);
+    ASSERT_TRUE(outside);
+    EXPECT_EQ(outside->status, 416U);
+
+    const auto expect_whole = [&](const std::string& range, const std::string& if_range) {
+        SCOPED_TRACE(range + " " + if_range);
+        const auto got = get(range, if_range);
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->status, 200U);
+        EXPECT_EQ(got->body, "hello world");
+        EXPECT_EQ(got->header("ETag"), tag);
+        EXPECT_EQ(got->headers.count("Content-Range"), 0U);
+    };
+    const std::vector<std::string> others = {
+        "\"5d41402abc4b2a76b9719d911017c592\"",  // of other bytes
+        "W/" + tag,
+        tag.substr(1, tag.size() - 2),  // without its quotes
+        tag.substr(1),
+        tag.substr(0, tag.size() - 1),
+        "Wed, 30 Dec 2026 10:00:00 GMT",
+        tag + ", " + tag,
+        tag + "\r\nIf-Range: " + tag,  // two headers
+        "\"\"",
+        "\"",
+        "",
+    };
+    for (const auto& other : others) {
+        expect_whole("bytes=5-", other);
+        expect_whole("bytes=11-", other);  // no bytes of the object, but not a 416
+    }
+    // Without a range, there is nothing to ignore.
+    expect_whole("", tag);
+    expect_whole("", "\"other\"");
+}
+
 }  // namespace

@@ -86,6 +86,13 @@ std::optional<store::Part> parse_range(std::string_view text) {
     return store::FromTo{*first, *last};
 }
 
+// The ETag inside an If-Range header. Returns nothing if it is not in quotes, as with a weak ETag or
+// a date. Those never match an object.
+std::optional<std::string_view> parse_if_range(std::string_view text) {
+    if (text.size() < 2 || text.front() != '"' || text.back() != '"') return std::nullopt;
+    return text.substr(1, text.size() - 2);
+}
+
 status status_for(const data::Error& error) {
     return error.code == ErrorCode::invalid ? status::bad_request : status::internal_server_error;
 }
@@ -213,13 +220,18 @@ private:
         if (request.method() == protocol::verb::get) {
             connection.answering = true;
             connection.stream.expires_never();
-            const auto part = parse_range(values_of(request, "range").value_or(""));
+            auto part = parse_range(values_of(request, "range").value_or(""));
+            // The client wants the part only if it has the rest of this same version already.
+            const auto if_range = values_of(request, "if-range");
+            const auto only_if = if_range ? parse_if_range(*if_range) : std::nullopt;
+            if (if_range && !only_if) part.reset();
             auto object = co_await on_worker([&] {
-                return store_.get(*name, part.value_or(store::FromTo{}));
+                return store_.get(*name, part.value_or(store::FromTo{}), only_if);
             }); //like in typescript
             if (!object) co_return Reply{status_for(object.error())};
             if (!*object) co_return Reply{status::not_found};
             auto& [bytes, etag, offset, object_size] = **object;
+            if (only_if && *only_if != etag) part.reset();  // the store returned the whole object
             if (!part) co_return Reply{status::ok, std::move(bytes), std::move(etag)};
             if (bytes.empty()) {
                 co_return Reply{.code = status::range_not_satisfiable,

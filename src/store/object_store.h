@@ -108,9 +108,11 @@ public:
     [[nodiscard]] data::Result<void> remove(std::string_view name);
 
     // Returns nothing if there is no such object, and an error if the part is damaged. Everything
-    // returned belongs to one version of the object.
-    [[nodiscard]] data::Result<std::optional<Object>> get(std::string_view name,
-                                                          Part part = FromTo{}) const;
+    // returned belongs to one version of the object. If `only_if` is given and is not the ETag of
+    // that version, returns the whole object instead of the part.
+    [[nodiscard]] data::Result<std::optional<Object>> get(
+        std::string_view name, Part part = FromTo{},
+        std::optional<std::string_view> only_if = std::nullopt) const;
 
     // Deletes the data files that hold no object any more, and forgets deleted names that no
     // restart could bring back. Also empties files that are mostly dead, by copying their objects

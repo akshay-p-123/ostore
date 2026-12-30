@@ -1196,6 +1196,46 @@ TEST_F(ObjectStoreTest, OnlyDamageInABlockOfThePartStopsAGet) {
     }
 }
 
+TEST_F(ObjectStoreTest, PartIsReturnedOnlyIfTheEtagIsTheExpectedOne) {
+    const auto bytes = counting(10);
+    put("x", bytes);
+    const auto tag = tag_of(bytes);
+    const Bytes end(bytes.begin() + 7, bytes.end());
+    using ostore::store::Object;
+    EXPECT_EQ(store->get("x", Last{3}, tag).value(), (Object{end, tag, 7, 10}));
+    for (const std::string other : {"", "other", "tag-"}) {
+        EXPECT_EQ(store->get("x", Last{3}, other).value(), (Object{bytes, tag, 0, 10}));
+        EXPECT_EQ(store->get("x", FromTo{10}, other).value(), (Object{bytes, tag, 0, 10}));
+    }
+    EXPECT_EQ(store->get("unknown", Last{3}, tag).value(), std::nullopt);
+}
+
+// The GET finds the old version, whose file is then deleted, so it returns the new one. The client
+// has a part of the old or of the new version, and must get a part only in the second case.
+TEST_F(ReclaimTest, ExpectedEtagIsComparedWithTheVersionThatIsReturned) {
+    const auto before = filled(5000, 1);
+    const auto after = filled(9000, 2);
+    for (const bool client_has_new : {false, true}) {
+        SCOPED_TRACE(client_has_new);
+        put("x", before);
+        ASSERT_NO_FATAL_FAILURE(open());
+        const auto expected = tag_of(client_has_new ? after : before);
+        looked_up.close();
+        auto part = std::async(std::launch::async,
+                               [&] { return store->get("x", Last{5}, expected); });
+        const bool reached = looked_up.wait_until_reached();
+        const auto replaced = try_put("x", after);
+        const auto reclaimed = reclaim_here(*store);
+        looked_up.open();
+        const auto x = part.get();
+        ASSERT_TRUE(reached && replaced && reclaimed);
+        ASSERT_TRUE(x && *x);
+        EXPECT_EQ((*x)->etag, tag_of(after));
+        EXPECT_EQ((*x)->bytes, client_has_new ? filled(5, 2) : after);
+        EXPECT_EQ((*x)->offset, client_has_new ? 8995U : 0U);
+    }
+}
+
 // Replaces a 5000-byte object by one of 9000 bytes while a GET of its last 5 bytes is running.
 TEST_F(ReclaimTest, PartComesFromOneVersionWhileTheObjectIsReplaced) {
     for (const bool file_is_deleted : {false, true}) {
