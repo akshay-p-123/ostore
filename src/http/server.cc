@@ -83,6 +83,7 @@ enum class Received { complete, malformed, disconnected };
 struct Reply {
     status code;
     std::vector<std::byte> body = {};
+    std::string etag = {};  // without its quotes, or empty if there is no object to describe
 };
 
 }  // namespace
@@ -182,7 +183,7 @@ private:
             auto object = co_await on_worker([&] { return store_.get(*name); }); //like in typescript
             if (!object) co_return Reply{status_for(object.error())};
             if (!*object) co_return Reply{status::not_found};
-            co_return Reply{status::ok, std::move((*object)->bytes)};
+            co_return Reply{status::ok, std::move((*object)->bytes), std::move((*object)->etag)};
         }
         if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
         auto size = parser.content_length();
@@ -212,15 +213,17 @@ private:
 
         connection.answering = true;
         connection.stream.expires_never();
-        const auto result = co_await on_worker([&] {
+        auto reply = co_await on_worker([&] {
             const auto object =
                 open_body(std::as_writable_bytes(std::span(parser.get().body())), *claims);
-            if (!object) return object.error();
-            const auto saved = store_.put(*name, *object, hex(digest(EVP_md5(), object->data(), object->size())));
-            return saved ? status::ok : status_for(saved.error());
+            if (!object) return Reply{object.error()};
+            auto etag = hex(digest(EVP_md5(), object->data(), object->size()));
+            const auto saved = store_.put(*name, *object, etag);
+            if (!saved) return Reply{status_for(saved.error())};
+            return Reply{status::ok, {}, std::move(etag)};
         });
         parser.get().body() = {};  // free it before its reservation ends
-        co_return Reply{result};
+        co_return reply;
     }
 
     asio::awaitable<Received> receive(Connection& connection, Parser& parser, auto is_complete) {
@@ -246,6 +249,7 @@ private:
         using Body = protocol::span_body<const char>;
         protocol::response<Body> response(reply.code, 11);
         response.body() = {reinterpret_cast<const char*>(reply.body.data()), reply.body.size()};
+        if (!reply.etag.empty()) response.set(protocol::field::etag, '"' + reply.etag + '"');
         response.keep_alive(keep_alive);
         response.prepare_payload();
         protocol::response_serializer<Body> serializer(response);

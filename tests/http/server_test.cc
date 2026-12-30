@@ -16,6 +16,7 @@
 #include <future>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -62,6 +63,8 @@ std::string get_request(const std::string& path) {
 struct Response {
     unsigned status;
     std::string body;
+    beast_http::fields headers = {};
+    std::string header(const std::string& name) const { return std::string(headers[name]); }
 };
 
 // One connection, using plain sockets so that a test decides exactly which bytes are sent when.
@@ -105,7 +108,7 @@ public:
             }
             if (read_more(limit) <= 0) return std::nullopt;
         }
-        return Response{parser.get().result_int(), parser.get().body()};
+        return Response{parser.get().result_int(), parser.get().body(), parser.get().base()};
     }
     // Whether the server closes the connection without sending anything else.
     bool is_closed_by_server() {
@@ -1161,6 +1164,80 @@ TEST_F(ServerTest, MalformedHttpChunksAreRefused) {
     }
     EXPECT_EQ(status_of(put_request("/bucket/y", "hello")), 200U);
     EXPECT_FALSE(is_stored("bucket/x"));
+}
+
+TEST_F(ServerTest, PutAndGetReturnTheMd5AsTheEtag) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    // The MD5 of each body, as md5sum prints it.
+    const std::vector<std::pair<std::string, std::string>> bodies = {
+        {"hello", "\"5d41402abc4b2a76b9719d911017c592\""},
+        {"world", "\"7d793037a0760186574b0282f2f435e7\""},
+        {"", "\"d41d8cd98f00b204e9800998ecf8427e\""}};
+    for (const auto& [body, etag] : bodies) {
+        const auto put = client.request(put_request("/bucket/x", body));
+        ASSERT_TRUE(put);
+        EXPECT_EQ(put->status, 200U);
+        EXPECT_EQ(put->header("ETag"), etag);
+        const auto got = client.request(get_request("/bucket/x"));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->body, body);
+        EXPECT_EQ(got->header("ETag"), etag);
+    }
+    const auto unknown = client.request(get_request("/bucket/unknown"));
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(unknown->status, 404U);
+    EXPECT_EQ(unknown->headers.count("ETag"), 0U);
+}
+
+// Uses real files, because the simulated disk does not survive a restart.
+TEST_F(ServerTest, EtagStaysTheSameAfterARestartAndACopy) {
+    ObjectStore::System system;
+    system.used_share = [](const std::string&) -> Result<double> { return 0.0; };
+    system.file_size_limit = 65536;  // room for a few objects, so that files fill up
+    const auto real = directory / "real";
+    fs::create_directory(real);
+    const auto restart = [&] {
+        server.reset();
+        store.reset();
+        auto opened = ObjectStore::open(real, system);
+        ASSERT_TRUE(opened) << opened.error().message;
+        store = std::move(*opened);
+        ASSERT_NO_FATAL_FAILURE(start());
+    };
+    const auto data_files = [&] {
+        std::set<std::string> names;
+        for (const auto& entry : fs::directory_iterator(real)) {
+            if (entry.path().extension() == ".data") names.insert(entry.path().filename());
+        }
+        return names;
+    };
+    const auto expect_hello = [&] {
+        const auto got = Client(server->port()).request(get_request("/bucket/x"));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->body, "hello");
+        EXPECT_EQ(got->header("ETag"), "\"5d41402abc4b2a76b9719d911017c592\"");
+    };
+    ASSERT_NO_FATAL_FAILURE(restart());
+    const auto first = data_files();
+    ASSERT_EQ(first.size(), 1U);
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello")), 200U);
+    ASSERT_NO_FATAL_FAILURE(expect_hello());
+
+    // Only the last of these stays alive, so the first file becomes mostly dead.
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_EQ(status_of(put_request("/bucket/other", std::to_string(i))), 200U);
+    }
+    ASSERT_GT(data_files().size(), 1U);
+    ASSERT_NO_FATAL_FAILURE(expect_hello());
+    // The first file held "x", so it can only be gone if "x" was copied.
+    ASSERT_TRUE(until([&] {
+        return store->reclaim().has_value() && !data_files().contains(*first.begin());
+    }));
+    ASSERT_NO_FATAL_FAILURE(expect_hello());
+
+    ASSERT_NO_FATAL_FAILURE(restart());
+    ASSERT_NO_FATAL_FAILURE(expect_hello());
 }
 
 }  // namespace
