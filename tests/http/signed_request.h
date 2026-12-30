@@ -96,6 +96,10 @@ struct Request {
     std::string bytes() const { return head() + body; }
 };
 
+inline std::string signing_key(const std::string& secret, const std::string& date) {
+    return hmac(hmac(hmac(hmac("AWS4" + secret, date), "us-east-1"), "s3"), "aws4_request");
+}
+
 struct Signing {
     std::string key_id = kKeyId;
     std::string secret = kSecret;
@@ -146,8 +150,7 @@ inline Request sign(Request request, const Signing& signing = {}) {
     const auto date = time.substr(0, 8);
     const auto scope = date + "/us-east-1/s3/aws4_request";
     const auto text = "AWS4-HMAC-SHA256\n" + time + "\n" + scope + "\n" + content_hash(canonical);
-    const auto key =
-        hmac(hmac(hmac(hmac("AWS4" + signing.secret, date), "us-east-1"), "s3"), "aws4_request");
+    const auto key = signing_key(signing.secret, date);
     request.headers["authorization"] = "AWS4-HMAC-SHA256 Credential=" + signing.key_id + "/" + scope +
                                        ", SignedHeaders=" + signed_names +
                                        ", Signature=" + hex(hmac(key, text));

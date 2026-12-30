@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "http/body.h"
 #include "http/signature.h"
 
 namespace ostore::http {
@@ -166,9 +167,11 @@ private:
         if (head == Received::malformed) co_return Reply{status::bad_request};
 
         const auto& request = parser.get();
-        const auto claims = check_signature(
+        const auto signature = check_signature(
             request, Key{options_.access_key_id, options_.secret_access_key},
             std::chrono::system_clock::now());
+        if (!signature) co_return Reply{signature.error()};
+        const auto claims = body_claims(request, *signature);
         if (!claims) co_return Reply{claims.error()};
         const auto name = name_of(request.target());
         if (!name) co_return Reply{name.error()};
@@ -181,10 +184,6 @@ private:
             co_return Reply{status::ok, std::move(**object)};
         }
         if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
-        // The body would be the object in another form, not the object itself.
-        if (request.count(protocol::field::content_encoding) > 0) {
-            co_return Reply{status::not_implemented};
-        }
         const auto size = parser.content_length();
         if (!size) co_return Reply{status::length_required};
         if (*size > options_.body_memory) co_return Reply{status::bad_request};
@@ -200,9 +199,10 @@ private:
         connection.answering = true;
         connection.stream.expires_never();
         const auto result = co_await on_worker([&] {
-            const auto bytes = std::as_bytes(std::span(request.body()));
-            if (!matches(bytes, *claims)) return status::bad_request;
-            const auto saved = store_.put(*name, bytes);
+            const auto object =
+                open_body(std::as_writable_bytes(std::span(parser.get().body())), *claims);
+            if (!object) return object.error();
+            const auto saved = store_.put(*name, *object);
             return saved ? status::ok : status_for(saved.error());
         });
         parser.get().body() = {};  // free it before its reservation ends

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <functional>
 #include <future>
 #include <map>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "../data/simulated_file.h"
+#include "chunked_upload.h"
 #include "signed_request.h"
 #include "store/object_store.h"
 
@@ -691,6 +693,317 @@ TEST_F(ServerTest, MissingOrUnknownContentHashIsRefused) {
         EXPECT_EQ(status_of(request.bytes()), 400U) << method;
     }
     EXPECT_FALSE(is_stored("bucket/x"));
+}
+
+const std::vector<std::string> kTrailerFormats = {kSignedChunksAndTrailer, kUnsignedChunksAndTrailer};
+const std::vector<std::string> kAllFormats = {kSignedChunks, kSignedChunksAndTrailer,
+                                              kUnsignedChunksAndTrailer};
+
+TEST_F(ServerTest, ChunkedUploadStoresOnlyTheObject) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const std::string large(100'000, 'x');
+    const std::string looks_like_a_chunk = "0\r\n\r\n5\r\nhello\r\n";
+    for (const auto& format : kAllFormats) {
+        for (const auto& data : std::vector<std::vector<std::string>>{
+                 {}, {"hello"}, {"hello", " ", "world"}, {large, "end"}, {looks_like_a_chunk, "x"}}) {
+            std::string object;
+            for (const auto& part : data) object += part;
+            const auto put = chunked_upload("/bucket/x", {.format = format, .data = data});
+            EXPECT_EQ(status_of(put.bytes()), 200U) << format << " " << data.size();
+            const auto got = Client(server->port()).request(get_request("/bucket/x"));
+            ASSERT_TRUE(got);
+            EXPECT_TRUE(got->body == object) << format << " " << data.size();
+            store->remove("bucket/x").value();
+        }
+    }
+}
+
+TEST_F(ServerTest, ChunkedUploadCanArriveOneByteAtATime) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        const auto name = "/bucket/" + format;
+        Client client(server->port());
+        const auto put = chunked_upload(name, {.format = format, .data = {"hello", " world"}});
+        for (const char byte : put.bytes()) ASSERT_TRUE(client.send({&byte, 1}));
+        const auto response = client.receive();
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 200U) << format;
+        const auto got = client.request(get_request(name));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->body, "hello world") << format;
+    }
+}
+
+TEST_F(ServerTest, ChangedChunksAreNotStored) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : {kSignedChunks, kSignedChunksAndTrailer}) {
+        // Equally large chunks, so that only the signatures can tell them apart.
+        const auto valid =
+            chunked_upload("/bucket/x", {.format = format, .data = {"aaaaa", "bbbbb", "ccccc"}});
+        std::map<std::string, Upload> changed;
+        for (std::size_t i = 0; i < 3; ++i) {
+            auto data = valid;
+            data.chunks[i][data.chunks[i].find("\r\n") + 2] = 'z';
+            changed.emplace("data of " + std::to_string(i), data);
+        }
+        for (std::size_t i = 0; i < 4; ++i) {
+            auto signature = valid;
+            auto& digit = signature.chunks[i][signature.chunks[i].find("\r\n") - 1];
+            digit = digit == '0' ? '1' : '0';
+            changed.emplace("signature of " + std::to_string(i), signature);
+        }
+        auto swapped = valid;
+        std::swap(swapped.chunks[0], swapped.chunks[1]);
+        changed.emplace("swapped", swapped);
+        for (std::size_t i = 0; i < 3; ++i) {
+            auto removed = valid;
+            removed.chunks.erase(removed.chunks.begin() + static_cast<std::ptrdiff_t>(i));
+            changed.emplace("removed " + std::to_string(i), removed);
+        }
+        auto repeated = valid;
+        repeated.chunks.insert(repeated.chunks.begin(), valid.chunks[0]);
+        changed.emplace("repeated", repeated);
+        for (const auto& [name, upload] : changed) {
+            EXPECT_EQ(status_of(upload.bytes()), 403U) << format << " " << name;
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " " << name;
+        }
+        EXPECT_EQ(status_of(valid.bytes()), 200U) << format;
+        store->remove("bucket/x").value();
+    }
+}
+
+TEST_F(ServerTest, ChunkedUploadWithoutItsEndIsNotStored) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        const auto valid = chunked_upload("/bucket/x", {.format = format, .data = {"hello", "world"}});
+        auto cut = valid;
+        cut.chunks.pop_back();
+        EXPECT_EQ(status_of(cut.bytes()), 400U) << format;
+        cut.trailer = cut.trailer_signature = cut.end = "";
+        EXPECT_EQ(status_of(cut.bytes()), 400U) << format;
+        cut.chunks.clear();
+        EXPECT_EQ(status_of(cut.bytes()), 400U) << format;
+        auto no_end = valid;
+        no_end.end = "";
+        EXPECT_EQ(status_of(no_end.bytes()), 400U) << format;
+        EXPECT_FALSE(is_stored("bucket/x")) << format;
+    }
+}
+
+TEST_F(ServerTest, MalformedChunkSizeIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        for (const std::string size : {"", "z", "-5", "+5", "0x5", " 5", "5 ", "fff", "7fffffffffffffff",
+                                       "ffffffffffffffff", "10000000000000005"}) {
+            auto put = chunked_upload("/bucket/x", {.format = format, .data = {"hello"}});
+            put.chunks[0].replace(0, 1, size);
+            EXPECT_EQ(status_of(put.bytes()), 400U) << format << " '" << size << "'";
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " '" << size << "'";
+        }
+    }
+}
+
+TEST_F(ServerTest, DecodedLengthMustBeRight) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        for (const auto& length :
+             {std::optional<std::string>(), std::optional<std::string>(""),
+              std::optional<std::string>("4"), std::optional<std::string>("6"),
+              std::optional<std::string>("-5"), std::optional<std::string>("5x"),
+              std::optional<std::string>("9223372036854775807"),
+              std::optional<std::string>("18446744073709551621")}) {
+            const auto put =
+                chunked_upload("/bucket/x", {.format = format,
+                                             .data = {"hello"},
+                                             .headers = {{"x-amz-decoded-content-length", length}}});
+            EXPECT_EQ(status_of(put.bytes()), 400U) << format << " " << length.value_or("missing");
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " " << length.value_or("missing");
+        }
+    }
+}
+
+TEST_F(ServerTest, BytesAfterAChunkedUploadAreRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kAllFormats) {
+        for (const std::string extra : {"x", "5\r\nhello\r\n"}) {
+            auto put = chunked_upload("/bucket/x", {.format = format, .data = {"hello"}});
+            put.end += extra;
+            EXPECT_EQ(status_of(put.bytes()), 400U) << format << " " << extra;
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " " << extra;
+        }
+    }
+}
+
+TEST_F(ServerTest, UnsupportedChunkedFormatIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const std::string format : {"STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD",
+                                     "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER"}) {
+        const auto put = chunked_upload(
+            "/bucket/x", {.data = {"hello"}, .headers = {{"x-amz-content-sha256", format}}});
+        EXPECT_EQ(status_of(put.bytes()), 501U) << format;
+        EXPECT_FALSE(is_stored("bucket/x"));
+    }
+}
+
+// The test's own CRCs, against the values that every implementation must give for this text:
+// https://reveng.sourceforge.io/crc-catalogue/all.htm
+TEST(ChecksumTest, CrcsGiveThePublishedValues) {
+    EXPECT_EQ(crc("123456789", 32, 0xEDB88320), 0xCBF43926U);
+    EXPECT_EQ(crc("123456789", 32, 0x82F63B78), 0xE3069283U);
+    EXPECT_EQ(crc("123456789", 64, 0x9A6C9329AC4BC9B5), 0xAE8B14860A799888U);
+}
+
+TEST_F(ServerTest, TrailersWithEveryChecksumAreAccepted) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& format : kTrailerFormats) {
+        for (const auto& kind : kChecksums) {
+            for (const std::string line_end : {"\r\n", "\n\r\n"}) {
+                const auto put = chunked_upload("/bucket/x", {.format = format,
+                                                              .data = {"hello", " world"},
+                                                              .checksum_kind = kind,
+                                                              .trailer_end = line_end});
+                EXPECT_EQ(status_of(put.bytes()), 200U) << format << " " << kind;
+                const auto got = Client(server->port()).request(get_request("/bucket/x"));
+                ASSERT_TRUE(got);
+                EXPECT_EQ(got->body, "hello world") << format << " " << kind;
+                store->remove("bucket/x").value();
+            }
+        }
+    }
+}
+
+TEST_F(ServerTest, ObjectThatDoesNotMatchItsTrailerIsNotStored) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& kind : kChecksums) {
+        for (const auto& format : kTrailerFormats) {
+            const auto wrong = chunked_upload(
+                "/bucket/x", {.format = format,
+                              .data = {"hello"},
+                              .checksum_kind = kind,
+                              .trailer = "x-amz-checksum-" + kind + ":" + checksum(kind, "other")});
+            EXPECT_EQ(status_of(wrong.bytes()), 400U) << format << " " << kind;
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " " << kind;
+        }
+        auto damaged = chunked_upload("/bucket/x", {.format = kUnsignedChunksAndTrailer,
+                                                    .data = {"hello", "world"},
+                                                    .checksum_kind = kind});
+        damaged.chunks[1][damaged.chunks[1].find("\r\n") + 2] = 'z';
+        EXPECT_EQ(status_of(damaged.bytes()), 400U) << kind;
+        EXPECT_FALSE(is_stored("bucket/x")) << kind;
+    }
+}
+
+TEST_F(ServerTest, MalformedTrailerIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto right = "x-amz-checksum-crc32:" + checksum("crc32", "hello");
+    for (const auto& format : kTrailerFormats) {
+        for (const auto& trailer :
+             {std::string(), std::string("x-amz-checksum-crc32"), std::string("x-amz-checksum-crc32:"),
+              std::string("x-amz-checksum-crc32:not base64!"), right + "AAAA",
+              "x-amz-checksum-sha1:" + checksum("sha1", "hello"), "other:" + right}) {
+            const auto put = chunked_upload(
+                "/bucket/x", {.format = format, .data = {"hello"}, .trailer = trailer});
+            EXPECT_EQ(status_of(put.bytes()), 400U) << format << " '" << trailer << "'";
+            EXPECT_FALSE(is_stored("bucket/x")) << format << " '" << trailer << "'";
+        }
+        auto missing = chunked_upload("/bucket/x", {.format = format, .data = {"hello"}});
+        missing.trailer = missing.trailer_signature = "";
+        EXPECT_EQ(status_of(missing.bytes()), 400U) << format;
+        const auto not_named = chunked_upload(
+            "/bucket/x",
+            {.format = format, .data = {"hello"}, .headers = {{"x-amz-trailer", std::nullopt}}});
+        EXPECT_EQ(status_of(not_named.bytes()), 400U) << format;
+        auto neither = not_named;
+        neither.trailer = neither.trailer_signature = "";
+        EXPECT_EQ(status_of(neither.bytes()), 400U) << format;
+        EXPECT_FALSE(is_stored("bucket/x")) << format;
+    }
+    // Announced, but these formats have no trailer.
+    const std::map<std::string, std::optional<std::string>> announced = {
+        {"x-amz-trailer", "x-amz-checksum-crc32"}};
+    EXPECT_EQ(status_of(chunked_upload("/bucket/x", {.data = {"hello"}, .headers = announced}).bytes()),
+              400U);
+    EXPECT_EQ(status_of(sign({.method = "PUT",
+                              .target = "/bucket/x",
+                              .headers = {{"x-amz-trailer", "x-amz-checksum-crc32"}},
+                              .body = "hello"})
+                            .bytes()),
+              400U);
+    EXPECT_FALSE(is_stored("bucket/x"));
+    auto repeated =
+        chunked_upload("/bucket/x", {.format = kUnsignedChunksAndTrailer, .data = {"hello"}});
+    repeated.trailer += repeated.trailer;
+    EXPECT_EQ(status_of(repeated.bytes()), 400U);
+    EXPECT_FALSE(is_stored("bucket/x"));
+}
+
+TEST_F(ServerTest, TrailerSignatureIsChecked) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto valid =
+        chunked_upload("/bucket/x", {.format = kSignedChunksAndTrailer, .data = {"hello"}});
+    auto wrong = valid;
+    auto& digit = wrong.trailer_signature[wrong.trailer_signature.size() - 3];
+    digit = digit == '0' ? '1' : '0';
+    EXPECT_EQ(status_of(wrong.bytes()), 403U);
+    auto missing = valid;
+    missing.trailer_signature = "";
+    EXPECT_EQ(status_of(missing.bytes()), 400U);
+    EXPECT_FALSE(is_stored("bucket/x"));
+    EXPECT_EQ(status_of(valid.bytes()), 200U);
+}
+
+TEST_F(ServerTest, ChecksumInAHeaderIsChecked) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (const auto& kind : kChecksums) {
+        const auto name = "x-amz-checksum-" + kind;
+        const auto puts = [&](const std::string& value) {
+            const Request plain{.method = "PUT",
+                                .target = "/bucket/x",
+                                .headers = {{name, value}},
+                                .body = "hello"};
+            auto unsigned_body = plain;
+            unsigned_body.headers["x-amz-content-sha256"] = kUnsignedPayload;
+            const auto chunked =
+                chunked_upload("/bucket/x", {.data = {"hello"}, .headers = {{name, value}}});
+            return std::vector{sign(plain).bytes(), sign(unsigned_body).bytes(), chunked.bytes()};
+        };
+        for (const auto& value : {checksum(kind, "other"), std::string("not base64!"), std::string()}) {
+            for (const auto& put : puts(value)) {
+                EXPECT_EQ(status_of(put), 400U) << kind << " '" << value << "'";
+                EXPECT_FALSE(is_stored("bucket/x")) << kind << " '" << value << "'";
+            }
+        }
+        for (const auto& put : puts(checksum(kind, "hello"))) {
+            EXPECT_EQ(status_of(put), 200U) << kind;
+            store->remove("bucket/x").value();
+        }
+    }
+}
+
+TEST_F(ServerTest, UnknownChecksumIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    EXPECT_EQ(status_of(sign({.method = "PUT",
+                              .target = "/bucket/x",
+                              .headers = {{"x-amz-checksum-xxhash64", "AAAAAAAAAAA="}},
+                              .body = "hello"})
+                            .bytes()),
+              501U);
+    for (const auto& format : kTrailerFormats) {
+        const auto put = chunked_upload("/bucket/x", {.format = format,
+                                                      .data = {"hello"},
+                                                      .trailer = "x-amz-checksum-xxhash64:AAAAAAAAAAA=",
+                                                      .headers = {{"x-amz-trailer",
+                                                                   "x-amz-checksum-xxhash64"}}});
+        EXPECT_EQ(status_of(put.bytes()), 501U) << format;
+    }
+    EXPECT_FALSE(is_stored("bucket/x"));
+    // A GET may ask for the checksum with this header, which has the same start.
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello")), 200U);
+    EXPECT_EQ(status_of(sign({.method = "GET",
+                              .target = "/bucket/x",
+                              .headers = {{"x-amz-checksum-mode", "ENABLED"}}})
+                            .bytes()),
+              200U);
 }
 
 }  // namespace

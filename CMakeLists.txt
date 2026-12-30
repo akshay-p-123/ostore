@@ -45,7 +45,11 @@ target_link_libraries(store PUBLIC data metadata)
 
 # Boost's headers are installed by tools/dev/Dockerfile.
 find_package(OpenSSL REQUIRED)
-add_library(http src/http/server.cc src/http/signature.cc)
+add_library(http
+  src/http/body.cc
+  src/http/digest.cc
+  src/http/server.cc
+  src/http/signature.cc)
 target_include_directories(http PUBLIC src)
 target_compile_options(http PRIVATE -Wall -Wextra -Wconversion -Werror)
 target_link_libraries(http PUBLIC store PRIVATE OpenSSL::Crypto)
