@@ -14,8 +14,6 @@
 namespace ostore::http {
 namespace {
 
-using boost::beast::http::status;
-
 constexpr std::string_view kAlgorithm = "AWS4-HMAC-SHA256";
 constexpr auto kMaxClockDifference = std::chrono::minutes(15);
 
@@ -173,39 +171,41 @@ std::optional<std::string> unescape(std::string_view text) {
     return bytes;
 }
 
-std::expected<Signed, status> check_signature(const RequestHead& request, const Key& key,
-                                              std::chrono::system_clock::time_point now) {
+std::expected<Signed, S3Error> check_signature(const RequestHead& request, const Key& key,
+                                               std::chrono::system_clock::time_point now) {
     const auto header = values_of(request, "authorization");
-    if (!header) return std::unexpected(status::forbidden);
+    if (!header) return std::unexpected(errors::kAccessDenied);
     const auto authorization = parse(*header);
-    if (!authorization) return std::unexpected(status::bad_request);
+    if (!authorization) return std::unexpected(errors::kAuthorizationHeaderMalformed);
 
     const auto sha256 = values_of(request, "x-amz-content-sha256");
-    if (!sha256) return std::unexpected(status::bad_request);
+    if (!sha256) return std::unexpected(errors::kMissingSecurityHeader);
 
     const std::string_view target = request.target();
     const auto question = target.find('?');
     const auto path = unescape(target.substr(0, question));
     const auto query =
         canonical_query(question == target.npos ? std::string_view() : target.substr(question + 1));
-    if (!path || !query) return std::unexpected(status::bad_request);
+    if (!path || !query) return std::unexpected(errors::kInvalidUri);
 
     const auto time_text = values_of(request, "x-amz-date").value_or("");
     const auto time = parse_time(time_text);
-    if (!time || !time_text.starts_with(authorization->date) || authorization->date.size() != 8 ||
-        std::chrono::abs(now - *time) > kMaxClockDifference) {
-        return std::unexpected(status::forbidden);
+    if (!time || !time_text.starts_with(authorization->date) || authorization->date.size() != 8) {
+        return std::unexpected(errors::kAccessDenied);
+    }
+    if (std::chrono::abs(now - *time) > kMaxClockDifference) {
+        return std::unexpected(errors::kRequestTimeTooSkewed);
     }
 
     const auto names = split(authorization->signed_headers, ';');
-    if (!std::ranges::contains(names, "host")) return std::unexpected(status::forbidden);
+    if (!std::ranges::contains(names, "host")) return std::unexpected(errors::kAccessDenied);
     for (const auto& sent : request) {
         std::string name(sent.name_string());
         std::ranges::transform(name, name.begin(), [](char c) {
             return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
         });
         if (name.starts_with("x-amz-") && !std::ranges::contains(names, name)) {
-            return std::unexpected(status::forbidden);
+            return std::unexpected(errors::kAccessDenied);
         }
     }
 
@@ -213,7 +213,7 @@ std::expected<Signed, status> check_signature(const RequestHead& request, const 
     canonical += "\n" + escape(*path, "/") + "\n" + *query + "\n";
     for (const auto name : names) {
         const auto values = values_of(request, name);
-        if (!values) return std::unexpected(status::forbidden);
+        if (!values) return std::unexpected(errors::kSignatureDoesNotMatch);
         canonical.append(name).append(":").append(*values).append("\n");
     }
     canonical.append("\n").append(authorization->signed_headers).append("\n").append(*sha256);
@@ -225,7 +225,8 @@ std::expected<Signed, status> check_signature(const RequestHead& request, const 
     const auto region_key = hmac_sha256(day_key, authorization->region);
     auto signing_key = hmac_sha256(hmac_sha256(region_key, "s3"), "aws4_request");
     const bool valid = same_signature(hex(hmac_sha256(signing_key, text)), authorization->signature);
-    if (!valid || authorization->key_id != key.id) return std::unexpected(status::forbidden);
+    if (authorization->key_id != key.id) return std::unexpected(errors::kInvalidAccessKeyId);
+    if (!valid) return std::unexpected(errors::kSignatureDoesNotMatch);
     return Signed{*sha256, SignatureChain(std::move(signing_key), time_and_scope,
                                           std::string(authorization->signature))};
 }

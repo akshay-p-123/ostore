@@ -2,12 +2,13 @@
 
 #include <boost/beast/http/fields.hpp>
 #include <boost/beast/http/message.hpp>
-#include <boost/beast/http/status.hpp>
 #include <chrono>
 #include <expected>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include "http/s3_error.h"
 
 namespace ostore::http {
 
@@ -41,9 +42,8 @@ struct Signed {
     SignatureChain chain;
 };
 
-// Needs only the head of the request. Returns the status to refuse the request with if the
-// signature is not valid. Any region is accepted, because the store has none.
-[[nodiscard]] std::expected<Signed, boost::beast::http::status> check_signature(
+// Needs only the head of the request. Any region is accepted, because the store has none.
+[[nodiscard]] std::expected<Signed, S3Error> check_signature(
     const RequestHead& request, const Key& key, std::chrono::system_clock::time_point now);
 
 // Every value sent with this name, or nothing if there is none.

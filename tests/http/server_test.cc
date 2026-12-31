@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <iconv.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -9,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <boost/beast/http.hpp>
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -20,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -97,8 +101,10 @@ public:
         return true;
     }
     // Nothing if the server closed the connection, or took too long.
-    std::optional<Response> receive(std::chrono::milliseconds limit = 10s) {
+    // The response to a HEAD request has no body, whatever its headers say.
+    std::optional<Response> receive(std::chrono::milliseconds limit = 10s, bool to_head = false) {
         beast_http::response_parser<beast_http::string_body> parser;
+        parser.skip(to_head);
         parser.body_limit(boost::none);
         parser.eager(true);
         while (!parser.is_done()) {
@@ -1609,6 +1615,194 @@ TEST_F(ServerTest, RangeIsIgnoredIfTheObjectIsNotTheOneTheClientHas) {
     // Without a range, there is nothing to ignore.
     expect_whole("", tag);
     expect_whole("", "\"other\"");
+}
+
+// Whether XML 1.0 allows the text: UTF-8 without control characters.
+bool is_xml_text(std::string text) {
+    const auto is_control = [](char c) {
+        return static_cast<unsigned char>(c) < 0x20 && !std::string_view("\t\n\r").contains(c);
+    };
+    if (std::ranges::any_of(text, is_control)) return false;
+    std::string converted(text.size() * 4 + 4, '\0');
+    char* from = text.data();
+    char* to = converted.data();
+    std::size_t from_left = text.size();
+    std::size_t to_left = converted.size();
+    const auto converter = ::iconv_open("UTF-32LE", "UTF-8");
+    const bool valid = ::iconv(converter, &from, &from_left, &to, &to_left) != std::size_t(-1);
+    ::iconv_close(converter);
+    return valid && from_left == 0;
+}
+
+struct S3Error {
+    std::string code;
+    std::string message;
+    std::string resource;
+    std::string request_id;
+};
+
+// Returns nothing if the response is not an error as S3 describes it.
+std::optional<S3Error> error_in(const Response& response) {
+    if (response.header("Content-Type") != "application/xml") return std::nullopt;
+    if (!is_xml_text(response.body)) return std::nullopt;
+    // The parser below accepts an "&" that starts no escape, but XML does not.
+    const std::string_view body = response.body;
+    for (auto at = body.find('&'); at != body.npos; at = body.find('&', at + 1)) {
+        const auto rest = body.substr(at);
+        const auto starts_with = [&](std::string_view escape) { return rest.starts_with(escape); };
+        const auto escapes = {"&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#"};
+        if (std::ranges::none_of(escapes, starts_with)) return std::nullopt;
+    }
+    try {
+        std::istringstream text(response.body);
+        boost::property_tree::ptree xml;
+        boost::property_tree::read_xml(text, xml);
+        const auto value = [&](const char* name) { return xml.get<std::string>(name); };
+        return S3Error{value("Error.Code"), value("Error.Message"), value("Error.Resource"),
+                       value("Error.RequestId")};
+    } catch (const boost::property_tree::ptree_error&) {
+        return std::nullopt;
+    }
+}
+
+// The codes and their statuses are in the S3 API Reference, under "Error".
+TEST_F(ServerTest, ErrorsNameTheirCause) {
+    options.body_memory = 10'000;
+    options.memory_wait = 50ms;
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello world")), 200U);
+
+    std::set<std::string> request_ids;
+    const auto expect_error = [&](const std::string& request, unsigned status, const std::string& code) {
+        SCOPED_TRACE(code + " for " + request.substr(0, request.find('\r')));
+        const auto response = Client(server->port()).request(request);
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, status);
+        EXPECT_FALSE(response->body.contains(kSecret));
+        const auto error = error_in(*response);
+        ASSERT_TRUE(error) << response->body;
+        EXPECT_EQ(error->code, code);
+        EXPECT_NE(error->message, "");
+        EXPECT_EQ(error->resource, "/bucket/x");
+        EXPECT_NE(error->request_id, "");
+        EXPECT_TRUE(request_ids.insert(error->request_id).second) << "used twice";
+    };
+    const Request get{.method = "GET", .target = "/bucket/x"};
+    const Request put{.method = "PUT", .target = "/bucket/x", .body = "hello"};
+    const auto put_with = [&](const std::string& name, const std::string& value) {
+        auto request = put;
+        request.headers[name] = value;
+        return sign(request).bytes();
+    };
+
+    expect_error("GET /bucket/x HTTP/1.1\r\nHost: test\r\n\r\n", 403, "AccessDenied");
+    expect_error(sign(get, {.key_id = "other"}).bytes(), 403, "InvalidAccessKeyId");
+    expect_error(sign(get, {.secret = "other"}).bytes(), 403, "SignatureDoesNotMatch");
+    expect_error(sign(get, {.clock_error = -16min}).bytes(), 403, "RequestTimeTooSkewed");
+    auto no_hash = sign(get);
+    no_hash.headers.erase("x-amz-content-sha256");
+    expect_error(no_hash.bytes(), 400, "MissingSecurityHeader");
+    expect_error(put_with("x-amz-content-sha256", "nonsense"), 400, "InvalidArgument");
+    expect_error(put_with("content-md5", "nonsense"), 400, "InvalidDigest");
+    expect_error(put_with("content-md5", content_md5("other")), 400, "BadDigest");
+    auto changed_body = sign(put);
+    changed_body.body = "jello";
+    expect_error(changed_body.bytes(), 400, "XAmzContentSHA256Mismatch");
+    expect_error(sign({.method = "PUT",
+                       .target = "/bucket/x",
+                       .headers = {{"transfer-encoding", "chunked"},
+                                   {"x-amz-content-sha256", kUnsignedPayload}},
+                       .body = "5\r\nhello\r\n0\r\n\r\n"})
+                     .bytes(),
+                 411, "MissingContentLength");
+    expect_error(put_request("/bucket/x", std::string(10'001, 'x')), 400, "EntityTooLarge");
+    expect_error(sign({.method = "DELETE", .target = "/bucket/x"}).bytes(), 501, "NotImplemented");
+    auto changed_chunk = chunked_upload("/bucket/x", {.data = {"aaaaa"}});
+    changed_chunk.chunks[0][changed_chunk.chunks[0].find("\r\n") + 2] = 'z';
+    expect_error(changed_chunk.bytes(), 403, "SignatureDoesNotMatch");
+    {
+        Client holder(server->port());
+        ASSERT_TRUE(holder.send(put_head("/bucket/holder", 8'000)));
+        ASSERT_TRUE(until([&] {
+            return status_of(put_request("/bucket/probe", std::string(8'000, 'x'))) == 503;
+        }));
+        expect_error(put_request("/bucket/x", std::string(8'000, 'x')), 503, "SlowDown");
+    }
+    ASSERT_EQ(status_of(get_request("/bucket/x")), 200U);
+    disk.fail_flush(disk.flushes_started() + 1);
+    expect_error(put_request("/bucket/x", "hello"), 500, "InternalError");
+}
+
+TEST_F(ServerTest, ErrorsOfAGetNameTheObjectAndKeepTheirHeaders) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello world")), 200U);
+    const auto missing = Client(server->port()).request(get_request("/bucket/unknown"));
+    ASSERT_TRUE(missing);
+    EXPECT_EQ(missing->status, 404U);
+    const auto no_such_key = error_in(*missing);
+    ASSERT_TRUE(no_such_key) << missing->body;
+    EXPECT_EQ(no_such_key->code, "NoSuchKey");
+    EXPECT_EQ(no_such_key->resource, "/bucket/unknown");
+
+    const auto outside = Client(server->port()).request(
+        sign({.method = "GET", .target = "/bucket/x", .headers = {{"range", "bytes=11-"}}}).bytes());
+    ASSERT_TRUE(outside);
+    EXPECT_EQ(outside->status, 416U);
+    EXPECT_EQ(outside->header("Content-Range"), "bytes */11");
+    const auto invalid_range = error_in(*outside);
+    ASSERT_TRUE(invalid_range) << outside->body;
+    EXPECT_EQ(invalid_range->code, "InvalidRange");
+    EXPECT_EQ(invalid_range->resource, "/bucket/x");
+
+    // Neither has a name that could be read, but the client still gets an error it can parse.
+    for (const auto& [request, code] : std::map<std::string, std::string>{
+             {get_request("/bucket/a%zz"), "InvalidURI"}, {"nonsense\r\n\r\n", ""}}) {
+        const auto response = Client(server->port()).request(request);
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 400U);
+        const auto error = error_in(*response);
+        ASSERT_TRUE(error) << request << response->body;
+        if (!code.empty()) {
+            EXPECT_EQ(error->code, code);
+        }
+    }
+}
+
+TEST_F(ServerTest, UnusualNamesGiveValidXmlInErrors) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    std::vector<std::string> names = {"</Resource><Code>x", "a&b", "&lt;", "\"'", "]]>", "<!--",
+                                      "\x01\x1F", "\xFF\xFE", "\xED\xA0\x80"};
+    names.insert(names.end(), kUnusualNames.begin(), kUnusualNames.end());
+    std::vector<std::pair<std::string, std::string>> targets;  // with the name that each one means
+    for (const auto& name : names) targets.emplace_back("/bucket/" + escape(name), name);
+    // A client may also send these without escaping them.
+    for (const std::string name : {"a<b>&c", "&lt;", "\xFF\xFE", "\xE6\x97\xA5"}) {
+        targets.emplace_back("/bucket/" + name, name);
+    }
+    for (const auto& [target, name] : targets) {
+        const auto response = Client(server->port()).request(get_request(target));
+        ASSERT_TRUE(response) << target;
+        EXPECT_EQ(response->status, 404U) << target;
+        const auto error = error_in(*response);
+        ASSERT_TRUE(error) << target << " " << response->body;
+        EXPECT_EQ(error->code, "NoSuchKey");
+        EXPECT_TRUE(is_xml_text(error->resource)) << target;
+        // It may be escaped like in a URL, because XML cannot hold every byte.
+        EXPECT_EQ(unescape(error->resource), "/bucket/" + name) << response->body;
+    }
+}
+
+// A client does not expect a body here, and would read it as the start of the next response.
+TEST_F(ServerTest, ErrorForAHeadRequestHasNoBody) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "hello")), 200U);
+    Client client(server->port());
+    ASSERT_TRUE(client.send(sign({.method = "HEAD", .target = "/bucket/x"}).bytes()));
+    const auto response = client.receive(10s, true);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 501U);
+    ASSERT_TRUE(client.send(get_request("/bucket/x")));
+    expect_response(client, "hello");
 }
 
 }  // namespace

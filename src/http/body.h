@@ -1,6 +1,5 @@
 #pragma once
 
-#include <boost/beast/http/status.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -10,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "http/s3_error.h"
 #include "http/signature.h"
 
 namespace ostore::http {
@@ -37,10 +37,10 @@ struct BodyClaims {
     std::optional<Chunks> chunks;
 };
 
-// Needs only the head of the request. Returns the status to refuse the request with if it asks for
-// something that is malformed, or that the server cannot check.
-[[nodiscard]] std::expected<BodyClaims, boost::beast::http::status> body_claims(
-    const RequestHead& request, Signed signature);
+// Needs only the head of the request. Returns an error if it asks for something that is malformed, or
+// that the server cannot check.
+[[nodiscard]] std::expected<BodyClaims, S3Error> body_claims(const RequestHead& request,
+                                                             Signed signature);
 
 // Room for an object of this size in chunks of at least 8 KiB, the smallest that S3 allows except for
 // the last. The size must be far from the largest number, or this overflows.
@@ -52,10 +52,9 @@ struct BodyClaims {
     return object_size + (object_size / kSmallestChunk + 2) * kAroundOneChunk + kTrailer;
 }
 
-// Returns the object, which is a part of the body, or the status to refuse the request with if any
-// claim is wrong. Chunks are joined in place, so this changes the body. It reads all of it, so it is
-// slow for a large one.
-[[nodiscard]] std::expected<std::span<const std::byte>, boost::beast::http::status> open_body(
-    std::span<std::byte> body, BodyClaims claims);
+// Returns the object, which is a part of the body, or an error if any claim is wrong. Chunks are
+// joined in place, so this changes the body. It reads all of it, so it is slow for a large one.
+[[nodiscard]] std::expected<std::span<const std::byte>, S3Error> open_body(std::span<std::byte> body,
+                                                                          BodyClaims claims);
 
 }  // namespace ostore::http

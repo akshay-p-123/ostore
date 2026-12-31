@@ -20,6 +20,7 @@
 #include <limits>
 #include <list>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -32,6 +33,7 @@
 
 #include "http/body.h"
 #include "http/digest.h"
+#include "http/s3_error.h"
 #include "http/signature.h"
 
 namespace ostore::http {
@@ -51,13 +53,13 @@ constexpr std::size_t kReadSize = 65536;
 // Reports errors in this variable instead of throwing them.
 auto redirect(error_code& error) { return asio::redirect_error(asio::use_awaitable, error); }
 
-// The object's name, or the status to refuse the request with.
-std::expected<std::string, status> name_of(std::string_view target) {
+// The object's name.
+std::expected<std::string, S3Error> name_of(std::string_view target) {
     // What follows the "?" can ask for something else than the object.
-    if (target.contains('?')) return std::unexpected(status::not_implemented);
-    if (target.size() < 2 || target.front() != '/') return std::unexpected(status::bad_request);
+    if (target.contains('?')) return std::unexpected(errors::kNotImplemented);
+    if (target.size() < 2 || target.front() != '/') return std::unexpected(errors::kInvalidUri);
     auto name = unescape(target.substr(1));
-    if (!name) return std::unexpected(status::bad_request);
+    if (!name) return std::unexpected(errors::kInvalidUri);
     return std::move(*name);
 }
 
@@ -94,8 +96,8 @@ std::optional<std::string_view> parse_if_range(std::string_view text) {
     return text.substr(1, text.size() - 2);
 }
 
-status status_for(const data::Error& error) {
-    return error.code == ErrorCode::invalid ? status::bad_request : status::internal_server_error;
+S3Error s3_error(const data::Error& error) {
+    return error.code == ErrorCode::invalid ? errors::kInvalidArgument : errors::kInternalError;
 }
 
 // The memory for request bodies. Whoever finds too little of it left waits in a queue. Only used by
@@ -181,7 +183,10 @@ struct Reply {
     std::vector<std::byte> body = {};
     std::string etag = {};  // without its quotes, or empty if there is no object to describe
     std::string content_range = {};  // which bytes of the object these are, if not all of them
+    std::optional<S3Error> error = {};  // the body is made from it just before sending
 };
+
+Reply refused(const S3Error& error) { return {.code = error.status, .error = error}; }
 
 }  // namespace
 
@@ -253,9 +258,17 @@ private:
     asio::awaitable<bool> serve_one(Connection& connection) {
         Parser parser;
         parser.body_limit(boost::none);  // limited by the memory for all bodies instead
-        const auto reply = co_await answer(connection, parser);
+        auto reply = co_await answer(connection, parser);
         if (!reply) co_return false;
         connection.answering = true;
+        // The client would read a body after HEAD as the start of the next response.
+        if (reply->error && parser.get().method() != protocol::verb::head) {
+            const std::string_view target = parser.get().target();
+            const auto xml = to_xml(*reply->error, target.substr(0, target.find('?')),
+                                    std::format("{:016X}", next_request_id_++));
+            const auto bytes = std::as_bytes(std::span(xml));
+            reply->body.assign(bytes.begin(), bytes.end());
+        }
         const bool all_read = parser.is_done();
         const bool keep = all_read && parser.keep_alive() && !stopping_;
         const bool sent = co_await send(connection, *reply, keep);
@@ -268,17 +281,17 @@ private:
     asio::awaitable<std::optional<Reply>> answer(Connection& connection, Parser& parser) {
         const auto head = co_await receive(connection, parser, [&] { return parser.is_header_done(); });
         if (head == Received::disconnected) co_return std::nullopt;
-        if (head == Received::malformed) co_return Reply{status::bad_request};
+        if (head == Received::malformed) co_return refused(errors::kInvalidRequest);
 
         const auto& request = parser.get();
         const auto signature = check_signature(
             request, Key{options_.access_key_id, options_.secret_access_key},
             std::chrono::system_clock::now());
-        if (!signature) co_return Reply{signature.error()};
+        if (!signature) co_return refused(signature.error());
         const auto claims = body_claims(request, *signature);
-        if (!claims) co_return Reply{claims.error()};
+        if (!claims) co_return refused(claims.error());
         const auto name = name_of(request.target());
-        if (!name) co_return Reply{name.error()};
+        if (!name) co_return refused(name.error());
         if (request.method() == protocol::verb::get) {
             connection.answering = true;
             connection.stream.expires_never();
@@ -290,21 +303,22 @@ private:
             auto object = co_await on_worker(get_workers_, [&] {
                 return store_.get(*name, part.value_or(store::FromTo{}), only_if);
             }); //like in typescript
-            if (!object) co_return Reply{status_for(object.error())};
-            if (!*object) co_return Reply{status::not_found};
+            if (!object) co_return refused(s3_error(object.error()));
+            if (!*object) co_return refused(errors::kNoSuchKey);
             auto& [bytes, etag, offset, object_size] = **object;
             if (only_if && *only_if != etag) part.reset();  // the store returned the whole object
             if (!part) co_return Reply{status::ok, std::move(bytes), std::move(etag)};
             if (bytes.empty()) {
-                co_return Reply{.code = status::range_not_satisfiable,
-                                .content_range = std::format("bytes */{}", object_size)};
+                auto reply = refused(errors::kInvalidRange);
+                reply.content_range = std::format("bytes */{}", object_size);
+                co_return reply;
             }
             auto content_range =
                 std::format("bytes {}-{}/{}", offset, offset + bytes.size() - 1, object_size);
             co_return Reply{status::partial_content, std::move(bytes), std::move(etag),
                             std::move(content_range)};
         }
-        if (request.method() != protocol::verb::put) co_return Reply{status::not_implemented};
+        if (request.method() != protocol::verb::put) co_return refused(errors::kNotImplemented);
         auto size = parser.content_length();
         // Without a Content-Length, HTTP sends the body in chunks of its own, which the parser
         // removes. The client must still say how large the object is, so that its memory can be
@@ -313,16 +327,16 @@ private:
             !size && beast::iequals(values_of(request, "transfer-encoding").value_or(""), "chunked");
         if (http_chunks && claims->chunks) {
             const auto object_size = claims->chunks->object_size;
-            if (object_size > options_.body_memory) co_return Reply{status::bad_request};
+            if (object_size > options_.body_memory) co_return refused(errors::kEntityTooLarge);
             size = room_for_chunks(object_size);
             parser.body_limit(size);
         }
-        if (!size) co_return Reply{status::length_required};
-        if (*size > options_.body_memory) co_return Reply{status::bad_request};
+        if (!size) co_return refused(errors::kMissingContentLength);
+        if (*size > options_.body_memory) co_return refused(errors::kEntityTooLarge);
         if (stopping_) co_return std::nullopt;
         if (!co_await body_memory_.take(*size, options_.memory_wait)) {
             if (stopping_) co_return std::nullopt;
-            co_return Reply{status::service_unavailable};
+            co_return refused(errors::kSlowDown);
         }
         const Reservation reservation(body_memory_, *size);
         // At once, because a vector that grows step by step can take twice the memory it needs.
@@ -332,7 +346,7 @@ private:
         if (body == Received::disconnected) co_return std::nullopt;
         if (body == Received::malformed) {
             parser.get().body() = {};  // free it before its reservation ends
-            co_return Reply{status::bad_request};
+            co_return refused(errors::kInvalidRequest);
         }
 
         connection.answering = true;
@@ -340,10 +354,10 @@ private:
         auto reply = co_await on_worker(put_workers_, [&] {
             const auto object =
                 open_body(std::as_writable_bytes(std::span(parser.get().body())), *claims);
-            if (!object) return Reply{object.error()};
+            if (!object) return refused(object.error());
             auto etag = hex(digest(EVP_md5(), object->data(), object->size()));
             const auto saved = store_.put(*name, *object, etag);
-            if (!saved) return Reply{status_for(saved.error())};
+            if (!saved) return refused(s3_error(saved.error()));
             return Reply{status::ok, {}, std::move(etag)};
         });
         parser.get().body() = {};  // free it before its reservation ends
@@ -373,6 +387,7 @@ private:
         using Body = protocol::span_body<const char>;
         protocol::response<Body> response(reply.code, 11);
         response.body() = {reinterpret_cast<const char*>(reply.body.data()), reply.body.size()};
+        if (reply.error) response.set(protocol::field::content_type, "application/xml");
         if (!reply.etag.empty()) response.set(protocol::field::etag, '"' + reply.etag + '"');
         if (!reply.content_range.empty()) {
             response.set(protocol::field::content_range, reply.content_range);
@@ -425,6 +440,8 @@ private:
     // Only used by the thread that runs the connections.
     std::set<Connection*> connections_;
     BodyMemory body_memory_{events_, options_.body_memory};
+    // Starts at random, so that ids from before a restart are unlikely to be used again.
+    std::uint64_t next_request_id_ = std::uint64_t{std::random_device{}()} << 32;
     bool stopping_ = false;
     std::thread thread_;
 };

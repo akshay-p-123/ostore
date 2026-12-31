@@ -48,6 +48,7 @@ find_package(OpenSSL REQUIRED)
 add_library(http
   src/http/body.cc
   src/http/digest.cc
+  src/http/s3_error.cc
   src/http/server.cc
   src/http/signature.cc)
 target_include_directories(http PUBLIC src)
