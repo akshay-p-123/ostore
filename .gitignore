@@ -5,3 +5,5 @@ __pycache__/
 /docs
 .vscode
 .devcontainer
+# CMake output if it is run outside the container. The real builds are in a Docker volume
+/build/
