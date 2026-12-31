@@ -5,8 +5,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "data/data_file.h"
@@ -66,6 +68,8 @@ public:
     // Returns once the change is on permanent storage. After an error the change may still
     // appear after a restart, and all later changes are refused until then.
     [[nodiscard]] data::Result<void> save(std::string_view name, const Entry& entry);
+    // The same for several names, with one flush. A restart finds all of the changes or none.
+    [[nodiscard]] data::Result<void> save(std::span<const std::pair<std::string, Entry>> entries);
 
     // Returns nothing if the name was never saved. Works even if changes are refused.
     [[nodiscard]] data::Result<std::optional<Entry>> get(std::string_view name) const;

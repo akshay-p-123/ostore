@@ -195,42 +195,59 @@ Result<std::uint64_t> RecordFile::records_size() const {
 }
 
 Result<Range> RecordFile::append(const Change& change, std::span<const std::byte> bytes) {
-    if (change.name.size() > kMaxNameSize) {
-        return std::unexpected(Error{ErrorCode::invalid, "the name is too long"});
-    }
-    if (change.etag.size() > kMaxEtagSize) {
-        return std::unexpected(Error{ErrorCode::invalid, "the ETag is too long"});
-    }
-    if (change.removed && !(bytes.empty() && change.etag.empty())) {
-        return std::unexpected(Error{ErrorCode::invalid, "a DELETE has no bytes and no ETag"});
-    }
-    const auto header_size = kFixedSize + change.name.size() + change.etag.size() + kChecksumSize;
-    const auto padded_size = record_size(change.name.size(), change.etag.size(), bytes.size());
-    Bytes record;
-    record.reserve(padded_size);
-    append_number(record, kRecordMarker);
-    append_number(record, change.number);
-    append_number(record, static_cast<std::uint8_t>(change.removed));
-    append_number(record, static_cast<std::uint8_t>(change.etag.size()));
-    append_number(record, static_cast<std::uint16_t>(change.name.size()));
-    append_number(record, std::uint64_t{bytes.size()});
-    for (const auto& text : {change.name, change.etag}) {
-        const auto text_bytes = std::as_bytes(std::span(text));
-        record.insert(record.end(), text_bytes.begin(), text_bytes.end());
-    }
-    append_number(record, checksum(id_, record));
-    record.insert(record.end(), bytes.begin(), bytes.end());
-    for (auto rest = bytes; !rest.empty();) {
-        const auto block = rest.first(std::min<std::size_t>(kBlockSize, rest.size()));
-        append_number(record, checksum(id_, block));
-        rest = rest.subspan(block.size());
-    }
-    record.resize(padded_size);
-
-    // Everything appended to the file is a multiple of kAlignment long, so this starts at one.
-    const auto saved = file_.append(record);
+    const Record record{change, bytes};
+    const auto saved = append(std::span(&record, 1));
     if (!saved) return std::unexpected(saved.error());
-    return Range{saved->offset + header_size, bytes.size()};
+    return saved->front();
+}
+
+Result<std::vector<Range>> RecordFile::append(std::span<const Record> records) {
+    std::uint64_t size = 0;
+    for (const auto& [change, bytes] : records) {
+        if (change.name.size() > kMaxNameSize) {
+            return std::unexpected(Error{ErrorCode::invalid, "the name is too long"});
+        }
+        if (change.etag.size() > kMaxEtagSize) {
+            return std::unexpected(Error{ErrorCode::invalid, "the ETag is too long"});
+        }
+        if (change.removed && !(bytes.empty() && change.etag.empty())) {
+            return std::unexpected(Error{ErrorCode::invalid, "a DELETE has no bytes and no ETag"});
+        }
+        size += record_size(change.name.size(), change.etag.size(), bytes.size());
+    }
+    Bytes all;
+    all.reserve(size);
+    std::vector<Range> ranges;  // of the objects' bytes, first from the start of `all`
+    ranges.reserve(records.size());
+    for (const auto& [change, bytes] : records) {
+        const auto start = all.size();
+        append_number(all, kRecordMarker);
+        append_number(all, change.number);
+        append_number(all, static_cast<std::uint8_t>(change.removed));
+        append_number(all, static_cast<std::uint8_t>(change.etag.size()));
+        append_number(all, static_cast<std::uint16_t>(change.name.size()));
+        append_number(all, std::uint64_t{bytes.size()});
+        for (const auto* text : {&change.name, &change.etag}) {
+            const auto text_bytes = std::as_bytes(std::span(*text));
+            all.insert(all.end(), text_bytes.begin(), text_bytes.end());
+        }
+        append_number(all, checksum(id_, std::span(all).subspan(start)));
+        ranges.push_back({all.size(), bytes.size()});
+        all.insert(all.end(), bytes.begin(), bytes.end());
+        for (auto rest = bytes; !rest.empty();) {
+            const auto block = rest.first(std::min<std::size_t>(kBlockSize, rest.size()));
+            append_number(all, checksum(id_, block));
+            rest = rest.subspan(block.size());
+        }
+        all.resize(start + record_size(change.name.size(), change.etag.size(), bytes.size()));
+    }
+
+    // Everything appended to the file is a multiple of kAlignment long, so every record starts at
+    // one.
+    const auto saved = file_.append(all);
+    if (!saved) return std::unexpected(saved.error());
+    for (auto& range : ranges) range.offset += saved->offset;
+    return ranges;
 }
 
 Result<Bytes> RecordFile::read(Range object, Range part) const {

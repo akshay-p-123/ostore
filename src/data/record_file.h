@@ -24,6 +24,11 @@ struct Change {
     bool operator==(const Change&) const = default;
 };
 
+struct Record {
+    Change change;
+    std::span<const std::byte> bytes;  // of the object. Not owned
+};
+
 // A data file that also says which change its bytes belong to, so that lost locations can be
 // restored from it. Several threads may use it at the same time.
 class RecordFile {
@@ -47,6 +52,9 @@ public:
     // Returns where the object's bytes are, once the whole record is on permanent storage.
     // After an error, the change may still be found by a scan.
     [[nodiscard]] Result<Range> append(const Change& change, std::span<const std::byte> bytes);
+    // The same for several records, with one write and one shared flush. Writes nothing if one of
+    // them is invalid. After any other error, a scan may find only some of the changes.
+    [[nodiscard]] Result<std::vector<Range>> append(std::span<const Record> records);
 
     // Returns part of an object, or an error if a block it touches is damaged. `object` must come
     // from a successful append. `part` is relative to the object's start and must be inside it.

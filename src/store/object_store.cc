@@ -261,30 +261,50 @@ Result<void> ObjectStore::restore_object(const std::string& name, const Entry& e
 
 Result<void> ObjectStore::put(std::string_view name, std::span<const std::byte> bytes,
                               std::string_view etag) {
-    return change(name, false, bytes, etag);
+    const std::string one(name);
+    return change(std::span(&one, 1), false, bytes, etag);
 }
 
-Result<void> ObjectStore::remove(std::string_view name) { return change(name, true, {}, {}); }
+Result<void> ObjectStore::remove(std::string_view name) {
+    const std::string one(name);
+    return change(std::span(&one, 1), true, {}, {});
+}
 
-Result<void> ObjectStore::change(std::string_view name, bool removed,
+Result<void> ObjectStore::remove_all(std::span<const std::string> names) {
+    std::vector<std::string> different(names.begin(), names.end());
+    std::ranges::sort(different);
+    const auto repeated = std::ranges::unique(different);
+    different.erase(repeated.begin(), repeated.end());
+    if (different.empty()) return {};
+    return change(different, true, {}, {});
+}
+
+Result<void> ObjectStore::change(std::span<const std::string> names, bool removed,
                                  std::span<const std::byte> bytes, std::string_view etag) {
-    if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
+    if (std::ranges::contains(names, "")) {
+        return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
+    }
     // One change to a name at a time. Otherwise the one with the lower number could be saved
-    // last, and a restore would then choose the other.
+    // last, and a restore would then choose the other. All names are locked in one step: a call
+    // that held some while it waited for others could wait forever for a call that does the same.
+    const auto is_locked = [&](const std::string& name) { return locked_.contains(name); };
     std::unique_lock lock(mutex_);
-    changed_.wait(lock, [&] { return !locked_.contains(name); });
-    const auto locked = locked_.emplace(name).first;
+    changed_.wait(lock, [&] { return std::ranges::none_of(names, is_locked); });
+    locked_.insert(names.begin(), names.end());
 
     Result<void> result;
     while (true) {
         changed_.wait(lock, [&] { return !replacing_; });
         DataFile& file = *current_;
         const auto number = file.number;
-        const data::Change change{++file.last_change, std::string(name), std::string(etag),
-                                  removed};
+        std::vector<data::Record> records;
+        records.reserve(names.size());
+        for (const auto& name : names) {
+            records.push_back({{++file.last_change, name, std::string(etag), removed}, bytes});
+        }
         ++file.changing;
         lock.unlock();
-        result = append_and_save(change, bytes, file);
+        result = append_and_save(records, file);
         lock.lock();
         --file.changing;
         changed_.notify_all();
@@ -301,16 +321,21 @@ Result<void> ObjectStore::change(std::string_view name, bool removed,
         }
         break;
     }
-    locked_.erase(locked);
+    for (const auto& name : names) locked_.erase(name);
     changed_.notify_all();
     return result;
 }
 
-Result<void> ObjectStore::append_and_save(const data::Change& change,
-                                          std::span<const std::byte> bytes, DataFile& file) {
-    const auto range = file.records->append(change, bytes);
-    if (!range) return std::unexpected(range.error());
-    return metadata_->save(change.name, entry_for(file.number, change, *range));
+Result<void> ObjectStore::append_and_save(std::span<const data::Record> records, DataFile& file) {
+    const auto ranges = file.records->append(records);
+    if (!ranges) return std::unexpected(ranges.error());
+    std::vector<std::pair<std::string, Entry>> entries;
+    entries.reserve(records.size());
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& change = records[i].change;
+        entries.emplace_back(change.name, entry_for(file.number, change, (*ranges)[i]));
+    }
+    return metadata_->save(entries);
 }
 
 Result<void> ObjectStore::replace_current(std::unique_lock<std::mutex>& lock) {

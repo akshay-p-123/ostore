@@ -106,6 +106,9 @@ public:
     [[nodiscard]] data::Result<void> put(std::string_view name, std::span<const std::byte> bytes,
                                          std::string_view etag);
     [[nodiscard]] data::Result<void> remove(std::string_view name);
+    // Removes all these names, which need not exist, with shared flushes. Removes none if one of
+    // them is not allowed. After any other error, some of them may be gone after a restart.
+    [[nodiscard]] data::Result<void> remove_all(std::span<const std::string> names);
 
     // Returns nothing if there is no such object, and an error if the part is damaged. Everything
     // returned belongs to one version of the object. If `only_if` is given and is not the ETag of
@@ -139,11 +142,11 @@ private:
     };
 
     ObjectStore(std::string directory, System system);
-    [[nodiscard]] data::Result<void> change(std::string_view name, bool removed,
+    // Makes the same change to all these names, which must be different.
+    [[nodiscard]] data::Result<void> change(std::span<const std::string> names, bool removed,
                                             std::span<const std::byte> bytes,
                                             std::string_view etag);
-    [[nodiscard]] data::Result<void> append_and_save(const data::Change& change,
-                                                     std::span<const std::byte> bytes,
+    [[nodiscard]] data::Result<void> append_and_save(std::span<const data::Record> records,
                                                      DataFile& file);
     // Saves the locations and deletions that RocksDB lost, and collects problems.
     [[nodiscard]] data::Result<void> restore(

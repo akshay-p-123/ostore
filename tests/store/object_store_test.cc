@@ -12,10 +12,12 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -2412,6 +2414,381 @@ TEST_F(RestoreTest, NothingIsCopiedWithoutNeed) {
     EXPECT_EQ(get("deleted").value(), std::nullopt);
     EXPECT_EQ(get("kept").value(), second);
     EXPECT_EQ(data_files().size(), 2U);  // the old file, and the one for new changes
+}
+
+using NameList = std::vector<std::string>;
+
+class RemoveAllTest : public ObjectStoreTest {
+protected:
+    void put_all(const NameList& names) {
+        int value = 1;
+        for (const auto& name : names) ASSERT_NO_FATAL_FAILURE(put(name, object(value++)));
+    }
+    // More than one block, so that a mixed or half object would be noticed.
+    static Bytes object(int value) { return filled(5000, value); }
+    bool is_gone(const std::string& name) const { return get(name).value() == std::nullopt; }
+};
+
+TEST_F(RemoveAllTest, DeletedObjectsStayDeletedAndOthersStay) {
+    ASSERT_NO_FATAL_FAILURE(put_all({"a", "b", "c", "other"}));
+    ASSERT_TRUE(store->remove_all(NameList{"a", "b", "c"}));
+    const auto check = [&] {
+        for (const std::string name : {"a", "b", "c"}) EXPECT_TRUE(is_gone(name)) << name;
+        EXPECT_EQ(get("other").value(), object(4));
+    };
+    check();
+    crash();
+    const auto original = directory;
+    for (const bool lose_log : {false, true}) {
+        SCOPED_TRACE(lose_log ? "log lost" : "log kept");
+        directory = root / (lose_log ? "lost" : "kept");
+        fs::copy(original, directory, fs::copy_options::recursive);
+        if (lose_log) {
+            ASSERT_FALSE(log().empty());
+            fs::resize_file(log(), 0);
+        }
+        ASSERT_NO_FATAL_FAILURE(open());
+        check();
+        EXPECT_TRUE(store->problems().empty());
+    }
+}
+
+TEST_F(RemoveAllTest, MissingAndRepeatedNamesCountAsDeleted) {
+    ASSERT_NO_FATAL_FAILURE(put_all({"a"}));
+    const NameList names = {"a", "missing", "a", "missing"};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_TRUE(store->remove_all(names));
+        EXPECT_TRUE(is_gone("a"));
+        EXPECT_TRUE(is_gone("missing"));
+    }
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_TRUE(is_gone("a"));
+}
+
+TEST_F(RemoveAllTest, NothingIsDeletedIfANameIsNotAllowed) {
+    ASSERT_NO_FATAL_FAILURE(put_all({"a"}));
+    for (const std::string& name : {std::string(), std::string(65536, 'n')}) {
+        const auto removed = store->remove_all(NameList{"a", name});
+        ASSERT_FALSE(removed);
+        EXPECT_EQ(removed.error().code, ErrorCode::invalid);
+        EXPECT_EQ(get("a").value(), object(1));
+    }
+    EXPECT_TRUE(store->remove_all(NameList{"a"}));
+}
+
+TEST_F(RemoveAllTest, PutAfterwardsSurvivesARestore) {
+    ASSERT_NO_FATAL_FAILURE(put_all({"a", "b"}));
+    ASSERT_TRUE(store->remove_all(NameList{"b", "a"}));
+    put("a", object(7));
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    ASSERT_NO_FATAL_FAILURE(open());
+    EXPECT_EQ(get("a").value(), object(7));
+    EXPECT_TRUE(is_gone("b"));
+}
+
+TEST_F(RemoveAllTest, ListContinuesInANewFileWhenOneIsFull) {
+    system.file_size_limit = kOneChange;
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_NO_FATAL_FAILURE(put_all({"a", "b", "c", "other"}));
+    const auto full = data_files().back();
+    ASSERT_TRUE(store->remove_all(NameList{"a", "b", "c"}));
+    EXPECT_GT(data_files().back(), full);
+    put("a", object(9));
+    for (int restart = 0; restart < 2; ++restart) {
+        EXPECT_EQ(get("a").value(), object(9));
+        EXPECT_TRUE(is_gone("b"));
+        EXPECT_TRUE(is_gone("c"));
+        EXPECT_EQ(get("other").value(), object(4));
+        ASSERT_NO_FATAL_FAILURE(empty_log());
+        ASSERT_NO_FATAL_FAILURE(open());
+    }
+}
+
+// If calls wait for each other forever, this stops the test program.
+TEST_F(RemoveAllTest, CallsWithTheSameNamesDoNotWaitForEachOtherForever) {
+    constexpr int kRounds = 50;
+    const NameList names = {"a", "b", "c", "d", "e"};
+    const NameList reversed(names.rbegin(), names.rend());
+    std::vector<std::future<bool>> threads;
+    for (const auto& list : {names, reversed, names, reversed}) {
+        threads.push_back(std::async(std::launch::async, [this, list] {
+            bool right = true;
+            for (int i = 0; i < kRounds; ++i) right &= store->remove_all(list).has_value();
+            return right;
+        }));
+    }
+    for (int thread = 1; thread <= 2; ++thread) {
+        threads.push_back(std::async(std::launch::async, [this, names, thread] {
+            bool right = true;
+            for (int i = 0; i < kRounds; ++i) {
+                right &= try_put(names[static_cast<std::size_t>(i) % names.size()],
+                                 object(thread)).has_value();
+            }
+            return right;
+        }));
+    }
+    for (auto& thread : threads) {
+        if (thread.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+            std::cerr << "the calls wait for each other\n";
+            std::abort();
+        }
+        EXPECT_TRUE(thread.get());
+    }
+    // Every name has the same winner after a restore.
+    std::vector<std::optional<Bytes>> winners;
+    for (const auto& name : names) winners.push_back(get(name).value());
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    ASSERT_NO_FATAL_FAILURE(open());
+    for (std::size_t i = 0; i < names.size(); ++i) EXPECT_EQ(get(names[i]).value(), winners[i]);
+}
+
+// Cuts the data file inside the records of the list, as if the program had stopped while writing.
+TEST_F(RemoveAllTest, ListThatWasPartlyWrittenLeavesObjectsWholeOrGone) {
+    const NameList names = {"a", "b", "c"};
+    ASSERT_NO_FATAL_FAILURE(put_all(names));
+    const auto before = fs::file_size(data_file());
+    ASSERT_TRUE(store->remove_all(names));
+    ASSERT_NO_FATAL_FAILURE(empty_log());
+    const auto original = directory;
+    const auto after = fs::file_size(data_file());
+    ASSERT_GT(after, before);
+    for (auto size = before; size <= after; size += 1000) {
+        SCOPED_TRACE("data file cut to " + std::to_string(size) + " bytes");
+        directory = root / ("cut-" + std::to_string(size));
+        fs::copy(original, directory, fs::copy_options::recursive);
+        fs::resize_file(data_file(), size);
+        ASSERT_NO_FATAL_FAILURE(open());
+        for (int i = 0; i < 3; ++i) {
+            const auto found = get(names[static_cast<std::size_t>(i)]);
+            ASSERT_TRUE(found) << found.error().message;
+            EXPECT_TRUE(!*found || **found == object(i + 1));
+        }
+        ASSERT_TRUE(store->remove_all(names));
+        for (const auto& name : names) EXPECT_TRUE(is_gone(name)) << name;
+    }
+}
+
+// The parameter says whether RocksDB's newest log is lost too.
+class RemoveAllPowerLossTest : public RemoveAllTest, public testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(LosesLog, RemoveAllPowerLossTest, testing::Bool());
+
+TEST_P(RemoveAllPowerLossTest, ObjectsAreWholeOrGoneAtEveryStepAndASecondTryWorks) {
+    const NameList names = {"a", "b", "c"};
+    store.reset();
+    const auto live = root / "live";
+    const auto flushed = root / "flushed";
+    fs::create_directory(live);
+    fs::create_directory(flushed);
+    struct Copy {
+        fs::path path;
+        bool acknowledged;
+    };
+    std::mutex mutex;
+    std::vector<Copy> copies;
+    std::atomic<bool> copying = false, acknowledged = false;
+    // One copy has only what was flushed, and the other everything that was written.
+    const std::function<void()> step = [&] {
+        if (!copying) return;
+        std::lock_guard lock(mutex);
+        for (const auto kept : {Names::flushed, Names::all}) {
+            const Copy copy{root / ("after-" + std::to_string(copies.size())), acknowledged};
+            fs::create_directory(copy.path);
+            faulty->copy_after_power_loss(live / "metadata", copy.path / "metadata", kept);
+            for (const auto& entry : fs::directory_iterator(kept == Names::all ? live : flushed)) {
+                if (entry.path().extension() == ".data") {
+                    fs::copy_file(entry.path(), copy.path / entry.path().filename());
+                }
+            }
+            copies.push_back(copy);
+        }
+    };
+    auto tracked = system;
+    tracked.create_file = [&](const std::string& in,
+                              const std::string& name) -> Result<std::unique_ptr<File>> {
+        auto file = ostore::data::create_file(in, name);
+        if (!file) return file;
+        return std::make_unique<TrackedFile>(std::move(*file), fs::path(in) / name, flushed / name,
+                                             mutex, step);
+    };
+    faulty->on_step = step;
+    {
+        const auto opened = ObjectStore::open(live, tracked);
+        ASSERT_TRUE(opened) << opened.error().message;
+        for (int i = 0; i < 3; ++i) {
+            const auto bytes = object(i + 1);
+            ASSERT_TRUE((*opened)->put(names[static_cast<std::size_t>(i)], bytes, tag_of(bytes)));
+        }
+        copying = true;
+        ASSERT_TRUE((*opened)->remove_all(names));
+        acknowledged = true;
+        step();
+        copying = false;
+        faulty->stopped = true;
+    }
+    faulty->stopped = false;
+    faulty->on_step = nullptr;
+
+    // The write and the flush of the data file, the flush of the log, and the end.
+    ASSERT_GE(copies.size(), 2u * 4);
+    for (const auto& copy : copies) {
+        SCOPED_TRACE(copy.path.filename().string() + (copy.acknowledged ? ", acknowledged" : ""));
+        directory = copy.path;
+        if (GetParam() && !log().empty()) fs::resize_file(log(), 0);
+        ASSERT_NO_FATAL_FAILURE(open());
+        for (int i = 0; i < 3; ++i) {
+            const auto found = get(names[static_cast<std::size_t>(i)]);
+            ASSERT_TRUE(found) << found.error().message;
+            if (copy.acknowledged) {
+                EXPECT_FALSE(*found);
+            }
+            EXPECT_TRUE(!*found || **found == object(i + 1));
+        }
+        ASSERT_TRUE(store->remove_all(names));
+        ASSERT_NO_FATAL_FAILURE(open());
+        for (const auto& name : names) EXPECT_TRUE(is_gone(name)) << name;
+    }
+}
+
+// The data file is on a disk that can pause and fail. The store cannot be opened again.
+class RemoveAllFaultTest : public RemoveAllTest {
+protected:
+    void SetUp() override {
+        system.create_file = [this](const std::string&,
+                                    const std::string&) -> Result<std::unique_ptr<File>> {
+            return std::make_unique<SimulatedFile>(disk);
+        };
+        ASSERT_NO_FATAL_FAILURE(ObjectStoreTest::SetUp());
+        ASSERT_NO_FATAL_FAILURE(put_all({"a", "b"}));
+    }
+    void TearDown() override {
+        disk.allow_flushes(SimulatedDisk::kNever);
+        faulty->hold_log_flushes(false);
+        for (const auto* running : {&removing, &putting, &putting_another}) {
+            if (running->valid()) running->wait();
+        }
+        ObjectStoreTest::TearDown();
+    }
+    void start_removing() {
+        removing = std::async(std::launch::async,
+                              [this] { return store->remove_all(NameList{"a", "b"}); });
+    }
+    bool until(const std::function<bool()>& condition) const {
+        for (int i = 0; i < 1000 && !condition(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return condition();
+    }
+    bool is_waiting() const {
+        return removing.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+    }
+    void expect_changes_are_refused() {
+        EXPECT_FALSE(store->remove_all(NameList{"a", "b"}));
+        EXPECT_FALSE(store->remove("a"));
+        EXPECT_FALSE(try_put("new", object(3)));
+    }
+
+    SimulatedDisk disk;
+    std::future<Result<void>> removing, putting, putting_another;
+};
+
+TEST_F(RemoveAllFaultTest, PutOfAnyNameInTheListWaitsForIt) {
+    for (const std::string name : {"a", "b"}) {
+        SCOPED_TRACE(name);
+        const auto log_flushes = faulty->log_flushes();
+        faulty->hold_log_flushes(true);
+        start_removing();
+        ASSERT_TRUE(until([&] { return faulty->log_flushes() > log_flushes; }));
+        const auto data_flushes = disk.flushes_started();
+        putting = std::async(std::launch::async, [&] { return try_put(name, object(5)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        EXPECT_EQ(disk.flushes_started(), data_flushes) << "the PUT did not wait";
+        faulty->hold_log_flushes(false);
+        EXPECT_TRUE(removing.get());
+        EXPECT_TRUE(putting.get());
+        EXPECT_EQ(get(name).value(), object(5));
+    }
+}
+
+TEST_F(RemoveAllFaultTest, ListThatWaitsForANameHoldsNoOther) {
+    const auto log_flushes = faulty->log_flushes();
+    faulty->hold_log_flushes(true);
+    putting = std::async(std::launch::async, [&] { return try_put("b", object(5)); });
+    ASSERT_TRUE(until([&] { return faulty->log_flushes() > log_flushes; }));
+    start_removing();
+    EXPECT_TRUE(is_waiting());
+    const auto data_flushes = disk.flushes_started();
+    putting_another = std::async(std::launch::async, [&] { return try_put("a", object(6)); });
+    EXPECT_TRUE(until([&] { return disk.flushes_started() > data_flushes; }))
+        << "the list holds a name while it waits";
+    faulty->hold_log_flushes(false);
+    EXPECT_TRUE(putting.get());
+    EXPECT_TRUE(putting_another.get());
+    EXPECT_TRUE(removing.get());
+}
+
+TEST_F(RemoveAllFaultTest, AThousandNamesShareTheirFlushes) {
+    NameList names;
+    for (int i = 0; i < 1000; ++i) names.push_back("name-" + std::to_string(i));
+    names[0] = "a";
+    names[999] = "b";
+    const auto data_flushes = disk.flushes_started();
+    const auto log_flushes = faulty->log_flushes();
+    ASSERT_TRUE(store->remove_all(names));
+    EXPECT_EQ(disk.flushes_started() - data_flushes, 1u);
+    EXPECT_EQ(faulty->log_flushes() - log_flushes, 1u);
+    EXPECT_TRUE(is_gone("a"));
+    EXPECT_TRUE(is_gone("b"));
+}
+
+TEST_F(RemoveAllFaultTest, NothingIsReportedBeforeBothFlushes) {
+    const auto data_flushes = disk.flushes_started();
+    const auto log_flushes = faulty->log_flushes();
+    disk.allow_flushes(data_flushes);
+    faulty->hold_log_flushes(true);
+    start_removing();
+    ASSERT_TRUE(until([&] { return disk.flushes_started() > data_flushes; }));
+    EXPECT_TRUE(is_waiting());
+    // RocksDB must not know of deletes that a restore could not find in the data file.
+    EXPECT_EQ(faulty->log_flushes(), log_flushes);
+    EXPECT_EQ(get("a").value(), object(1));
+
+    disk.allow_flushes(SimulatedDisk::kNever);
+    ASSERT_TRUE(until([&] { return faulty->log_flushes() > log_flushes; }));
+    EXPECT_TRUE(is_waiting());
+    faulty->hold_log_flushes(false);
+    EXPECT_TRUE(removing.get());
+    EXPECT_TRUE(is_gone("a"));
+    EXPECT_TRUE(is_gone("b"));
+}
+
+TEST_F(RemoveAllFaultTest, FailedFlushOfTheDataFileIsReported) {
+    disk.fail_flush(disk.flushes_started() + 1);
+    const auto removed = store->remove_all(NameList{"a", "b"});
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error().code, ErrorCode::stopped);
+    EXPECT_EQ(get("a").value(), object(1));
+    EXPECT_EQ(get("b").value(), object(2));
+    expect_changes_are_refused();
+}
+
+TEST_F(RemoveAllFaultTest, FailedWriteIsReported) {
+    const auto end = (disk.durable().size() + kAlignment - 1) / kAlignment * kAlignment;
+    disk.fail_write_at(end);
+    const auto removed = store->remove_all(NameList{"a", "b"});
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error().code, ErrorCode::io);
+    EXPECT_EQ(get("a").value(), object(1));
+    EXPECT_EQ(get("b").value(), object(2));
+    expect_changes_are_refused();
+}
+
+TEST_F(RemoveAllFaultTest, FailedFlushOfTheLogIsReported) {
+    faulty->fail_flushes(".log");
+    const auto removed = store->remove_all(NameList{"a", "b"});
+    faulty->fail_flushes("");
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error().code, ErrorCode::io);
+    expect_changes_are_refused();
 }
 
 }  // namespace

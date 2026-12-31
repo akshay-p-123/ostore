@@ -133,9 +133,20 @@ Result<bool> MetadataStore::is_finished(std::uint64_t file) const {
 }
 
 Result<void> MetadataStore::save(std::string_view name, const Entry& entry) {
-    if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
+    const std::pair one(std::string(name), entry);
+    return save(std::span(&one, 1));
+}
+
+Result<void> MetadataStore::save(std::span<const std::pair<std::string, Entry>> entries) {
+    rocksdb::WriteBatch batch;
+    for (const auto& [name, entry] : entries) {
+        if (name.empty()) return std::unexpected(Error{ErrorCode::invalid, "the name is empty"});
+        if (const auto status = batch.Put(object_key(name), encode(entry)); !status.ok()) {
+            return to_error(status);
+        }
+    }
     if (auto accepting = check_accepting(); !accepting) return accepting;
-    return finish(db_->Put(durable(), object_key(name), encode(entry)));
+    return finish(db_->Write(durable(), &batch));
 }
 
 Result<std::optional<Entry>> MetadataStore::get(std::string_view name) const {
