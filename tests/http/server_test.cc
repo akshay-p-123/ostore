@@ -1511,7 +1511,7 @@ TEST_F(ServerTest, RangeWithoutAnyByteOfTheObjectIsRefused) {
         {"/bucket/x", "bytes=-0", "bytes */11"},
         {"/bucket/empty", "bytes=0-", "bytes */0"},
         {"/bucket/empty", "bytes=0-0", "bytes */0"},
-        {"/bucket/empty", "bytes=-5", "bytes */0"},
+        {"/bucket/empty", "bytes=-0", "bytes */0"},
     };
     for (const auto& [path, range, content_range] : cases) {
         SCOPED_TRACE(path + " " + range);
@@ -1521,6 +1521,23 @@ TEST_F(ServerTest, RangeWithoutAnyByteOfTheObjectIsRefused) {
         EXPECT_EQ(got->header("Content-Range"), content_range);
     }
     EXPECT_EQ(status_of(get_range("/bucket/unknown", "bytes=0-4")), 404U);
+}
+
+// RFC 9110, section 14.1.2: the last bytes of an object that has fewer are the whole object. There is
+// no Content-Range for zero bytes, so the answer is a 200, as from S3.
+TEST_F(ServerTest, LastBytesOfAnEmptyObjectAreTheWholeObject) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    ASSERT_EQ(status_of(put_request("/bucket/empty", "")), 200U);
+    for (const std::string range : {"bytes=-1", "bytes=-5", "bytes=-99999999999999999999999999"}) {
+        SCOPED_TRACE(range);
+        const auto got = client.request(get_range("/bucket/empty", range));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(got->status, 200U);
+        EXPECT_EQ(got->body, "");
+        EXPECT_EQ(got->header("Content-Range"), "");
+        EXPECT_EQ(got->header("ETag"), "\"d41d8cd98f00b204e9800998ecf8427e\"");
+    }
 }
 
 TEST_F(ServerTest, RangeThatIsNotUnderstoodReturnsTheWholeObject) {
@@ -1946,9 +1963,25 @@ TEST_F(DeleteObjectsTest, ListSignedByCurlIsDeleted) {
 TEST_F(DeleteObjectsTest, MissingNamesAreReportedAsDeleted) {
     const auto request = delete_request(delete_xml({"a", "missing", "a"}));
     for (int attempt = 0; attempt < 2; ++attempt) {
-        expect_result(request, {.deleted = {"a", "a", "missing"}, .errors = {}});
+        expect_result(request, {.deleted = {"a", "missing"}, .errors = {}});
         EXPECT_FALSE(is_stored("bucket/a"));
     }
+}
+
+// As S3 does.
+TEST_F(DeleteObjectsTest, RepeatedNameIsReportedOnce) {
+    const auto too_long = std::string(ostore::data::RecordFile::kMaxNameSize, 'x');
+    expect_result(delete_request(delete_xml({"a", too_long, "a", too_long})),
+                  {.deleted = {"a"}, .errors = {{too_long, "KeyTooLongError"}}});
+    EXPECT_FALSE(is_stored("bucket/a"));
+    // An entry with a version asks for something else, so it has its own result.
+    expect_result(delete_request("<Delete>" + entry("b", "<VersionId>1</VersionId>") + entry("b") +
+                                 entry("b") + "</Delete>"),
+                  {.deleted = {"b"}, .errors = {{"b", "NotImplemented"}}});
+    EXPECT_FALSE(is_stored("bucket/b"));
+    disk.fail_flush(disk.flushes_started() + 1);
+    expect_result(delete_request(delete_xml({"other", "other"})),
+                  {.deleted = {}, .errors = {{"other", "InternalError"}}});
 }
 
 TEST_F(DeleteObjectsTest, NothingIsReportedBeforeTheDeletesAreFlushed) {

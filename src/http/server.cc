@@ -31,6 +31,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "data/record_file.h"
@@ -342,6 +343,9 @@ private:
             if (!*object) co_return refused(errors::kNoSuchKey);
             auto& [bytes, etag, offset, object_size] = **object;
             if (only_if && *only_if != etag) part.reset();  // the store returned the whole object
+            // The last bytes of an empty object are the whole object (RFC 9110, section 14.1.2).
+            const auto* last = part ? std::get_if<store::Last>(&*part) : nullptr;
+            if (last && last->count > 0 && object_size == 0) part.reset();
             if (!part) co_return Reply{status::ok, std::move(bytes), std::move(etag)};
             if (bytes.empty()) {
                 auto reply = refused(errors::kInvalidRange);
@@ -415,7 +419,10 @@ private:
         if (!list) return refused(list.error());
         std::vector<DeleteOutcome> outcomes;
         std::vector<std::string> names;
+        std::set<std::string> seen;
         for (auto& [key, has_condition] : list->entries) {
+            // Like S3, report a repeated name once.
+            if (!has_condition && !seen.insert(key).second) continue;
             auto name = bucket + "/" + key;
             std::optional<S3Error> error;
             if (has_condition) {
