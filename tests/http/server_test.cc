@@ -2140,4 +2140,152 @@ TEST_F(DeleteObjectsTest, OtherPostRequestsDeleteNothing) {
     }
 }
 
+// A client can send its headers with "Expect: 100-continue", and its body once the server says 100.
+Request expecting(Request request) {
+    request.more_lines = "Expect: 100-continue\r\n";  // not signed, like the AWS SDK for Java
+    return request;
+}
+Request expecting_put(const std::string& target, const std::string& body) {
+    return expecting(sign({.method = "PUT", .target = target, .body = body}));
+}
+// Sends the headers, and the body only after a 100. Returns the final response.
+std::optional<Response> send_when_told(Client& client, const Request& request) {
+    if (!client.send(request.head())) return std::nullopt;
+    const auto go_on = client.receive();
+    if (!go_on || go_on->status != 100) {
+        ADD_FAILURE() << "got " << (go_on ? go_on->status : 0) << " instead of 100";
+        return std::nullopt;
+    }
+    return client.request(request.body);
+}
+
+TEST_F(ServerTest, ClientThatAsksIsToldToSendItsBody) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    // Twice, because the connection must still be usable after the first.
+    for (const std::string name : {"a", "b"}) {
+        const auto response = send_when_told(client, expecting_put("/bucket/" + name, "hello"));
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 200U);
+        EXPECT_EQ(Client(server->port()).request(get_request("/bucket/" + name))->body, "hello");
+    }
+}
+
+TEST_F(ServerTest, ClientIsNotToldToSendABodyThatWillBeRefused) {
+    options.body_memory = 10'000;
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto first_status = [&](const Request& request) {
+        Client client(server->port());
+        client.send(request.head());
+        const auto response = client.receive(3s);
+        return response ? response->status : 0;
+    };
+    const Request put{.method = "PUT", .target = "/bucket/x", .body = "hello"};
+    EXPECT_EQ(first_status(expecting(put)), 403U);
+    EXPECT_EQ(first_status(expecting(sign(put, {.secret = "other"}))), 403U);
+    EXPECT_EQ(first_status(expecting_put("/bucket/a%zz", "hello")), 400U);
+    EXPECT_EQ(first_status(expecting_put("/bucket/x", std::string(10'001, 'x'))), 400U);
+    EXPECT_EQ(first_status(expecting_put("/bucket/x?partNumber=1&uploadId=2", "hello")), 501U);
+}
+
+TEST_F(ServerTest, ClientThatDoesNotAskIsNotToldToSendItsBody) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    Client client(server->port());
+    ASSERT_TRUE(client.send(put_head("/bucket/x", 5)));
+    EXPECT_FALSE(client.receive(200ms));
+}
+
+TEST_F(ServerTest, ClientThatAsksButDoesNotWaitIsServed) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const std::string large(5'000'000, 'x');
+    for (const auto& body : {std::string("hello"), std::string(), large}) {
+        Client client(server->port());
+        ASSERT_TRUE(client.send(expecting_put("/bucket/x", body).bytes()));
+        auto response = client.receive();
+        // The server may leave out the 100 if it has part of the body already.
+        if (response && response->status == 100) response = client.receive();
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 200U);
+        EXPECT_TRUE(Client(server->port()).request(get_request("/bucket/x"))->body == body);
+    }
+}
+
+TEST_F(ServerTest, ClientThatAsksCanSendSignedChunks) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto upload = chunked_upload("/bucket/x", {.data = {"hel", "lo"}});
+    auto request = expecting(upload.request);
+    request.body = upload.body();
+    Client client(server->port());
+    const auto response = send_when_told(client, request);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 200U);
+    EXPECT_EQ(Client(server->port()).request(get_request("/bucket/x"))->body, "hello");
+}
+
+TEST_F(ServerTest, ClientThatAsksCanSendAListToDelete) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/a", "hello")), 200U);
+    Request list{.method = "POST",
+                 .target = "/bucket?delete",
+                 .body = "<Delete><Object><Key>a</Key></Object></Delete>"};
+    list.headers["content-md5"] = base64(digest(EVP_md5(), list.body));
+    Client client(server->port());
+    const auto response = send_when_told(client, expecting(sign(list)));
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 200U);
+    EXPECT_FALSE(is_stored("bucket/a"));
+}
+
+TEST_F(ServerTest, ClientThatIsToldToSendButIsSilentIsDisconnected) {
+    options.body_memory = 10'000;
+    options.idle_limit = 1s;
+    ASSERT_NO_FATAL_FAILURE(start());
+    const std::string body(8'000, 'x');
+    Client silent(server->port());
+    ASSERT_TRUE(silent.send(expecting_put("/bucket/silent", body).head()));
+    const auto go_on = silent.receive();
+    ASSERT_TRUE(go_on);
+    EXPECT_EQ(go_on->status, 100U);
+    EXPECT_TRUE(silent.is_closed_by_server());
+    EXPECT_EQ(status_of(put_request("/bucket/x", body)), 200U);
+}
+
+// HTTP/1.0 has no 100, so such a client would take it for the final response.
+TEST_F(ServerTest, OldClientIsNotToldToSendItsBody) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto request = expecting_put("/bucket/x", "hello");
+    auto head = request.head();
+    head.replace(head.find("HTTP/1.1"), 8, "HTTP/1.0");
+    Client client(server->port());
+    ASSERT_TRUE(client.send(head));
+    EXPECT_FALSE(client.receive(200ms));
+    const auto response = client.request(request.body);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 200U);
+}
+
+TEST_F(MemoryWaitTest, ClientIsToldToSendItsBodyOnceItsMemoryIsFree) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(10s));
+    const auto request = expecting_put("/bucket/x", large);
+    Client waiting(server->port());
+    ASSERT_NO_FATAL_FAILURE(send(waiting, request.head()));
+    EXPECT_FALSE(waiting.receive(200ms));
+    finish_holder();
+    const auto go_on = waiting.receive();
+    ASSERT_TRUE(go_on);
+    EXPECT_EQ(go_on->status, 100U);
+    ASSERT_TRUE(waiting.send(request.body));
+    expect_response(waiting, "");
+}
+
+TEST_F(MemoryWaitTest, ClientThatGetsNoMemoryIsNotToldToSendItsBody) {
+    ASSERT_NO_FATAL_FAILURE(start_with_full_memory(200ms));
+    Client refused(server->port());
+    ASSERT_TRUE(refused.send(expecting_put("/bucket/x", large).head()));
+    const auto response = refused.receive();
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 503U);
+    finish_holder();
+}
+
 }  // namespace

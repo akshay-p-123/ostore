@@ -11,6 +11,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <charconv>
@@ -116,6 +117,12 @@ std::expected<std::string, S3Error> bucket_to_delete_from(std::string_view targe
 
 S3Error s3_error(const data::Error& error) {
     return error.code == ErrorCode::invalid ? errors::kInvalidArgument : errors::kInternalError;
+}
+
+// Whether the client may hold back its body until it gets a 100. HTTP/1.0 does not have that.
+bool waits_for_permission(const RequestHead& request) {
+    return request.version() >= 11 &&
+           beast::iequals(values_of(request, "expect").value_or(""), "100-continue");
 }
 
 // The memory for request bodies. Whoever finds too little of it left waits in a queue. Only used by
@@ -374,6 +381,11 @@ private:
         // At once, because a vector that grows step by step can take twice the memory it needs.
         parser.get().body().reserve(*size);
         parser.eager(true);
+        // Not earlier, so that a client that gets no memory does not send its body for nothing.
+        if (*size > 0 && waits_for_permission(request) && connection.buffer.size() == 0 &&
+            !co_await send_continue(connection)) {
+            co_return std::nullopt;
+        }
         const auto body = co_await receive(connection, parser, [&] { return parser.is_done(); });
         if (body == Received::disconnected) co_return std::nullopt;
         if (body == Received::malformed) {
@@ -444,6 +456,15 @@ private:
             connection.buffer.commit(got);
         }
         co_return Received::complete;
+    }
+
+    // Tells the client to send its body. The response to the request still follows.
+    asio::awaitable<bool> send_continue(Connection& connection) {
+        constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+        error_code error;
+        connection.stream.expires_after(options_.idle_limit);
+        co_await asio::async_write(connection.stream, asio::buffer(kContinue), redirect(error));
+        co_return !error;
     }
 
     asio::awaitable<bool> send(Connection& connection, const Reply& reply, bool keep_alive) {
