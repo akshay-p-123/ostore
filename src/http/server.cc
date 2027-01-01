@@ -1,5 +1,6 @@
 #include "http/server.h"
 
+#include <algorithm>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -31,7 +32,9 @@
 #include <utility>
 #include <vector>
 
+#include "data/record_file.h"
 #include "http/body.h"
+#include "http/delete_objects.h"
 #include "http/digest.h"
 #include "http/s3_error.h"
 #include "http/signature.h"
@@ -49,6 +52,9 @@ using protocol::status;
 using Parser = protocol::request_parser<protocol::vector_body<unsigned char>>;
 
 constexpr std::size_t kReadSize = 65536;
+// Of a list of objects to delete. Reading it makes copies, which the memory for bodies does not
+// include. S3 allows 1000 names of 1024 bytes, which is far less.
+constexpr std::uint64_t kMaxListSize = 16 * 1024 * 1024;
 
 // Reports errors in this variable instead of throwing them.
 auto redirect(error_code& error) { return asio::redirect_error(asio::use_awaitable, error); }
@@ -94,6 +100,18 @@ std::optional<store::Part> parse_range(std::string_view text) {
 std::optional<std::string_view> parse_if_range(std::string_view text) {
     if (text.size() < 2 || text.front() != '"' || text.back() != '"') return std::nullopt;
     return text.substr(1, text.size() - 2);
+}
+
+// The bucket that a POST wants to delete objects from. No other POST is supported.
+std::expected<std::string, S3Error> bucket_to_delete_from(std::string_view target) {
+    const auto question = target.find('?');
+    const auto query = question == target.npos ? "" : target.substr(question + 1);
+    if (query != "delete" && query != "delete=") return std::unexpected(errors::kNotImplemented);
+    auto path = target.substr(0, question);
+    if (path.ends_with('/')) path.remove_suffix(1);
+    auto bucket = name_of(path);
+    if (bucket && bucket->contains('/')) return std::unexpected(errors::kNotImplemented);
+    return bucket;
 }
 
 S3Error s3_error(const data::Error& error) {
@@ -183,10 +201,20 @@ struct Reply {
     std::vector<std::byte> body = {};
     std::string etag = {};  // without its quotes, or empty if there is no object to describe
     std::string content_range = {};  // which bytes of the object these are, if not all of them
+    std::string_view content_type = {};
     std::optional<S3Error> error = {};  // the body is made from it just before sending
 };
 
-Reply refused(const S3Error& error) { return {.code = error.status, .error = error}; }
+constexpr std::string_view kXml = "application/xml";
+
+std::vector<std::byte> to_bytes(std::string_view text) {
+    const auto bytes = std::as_bytes(std::span(text));
+    return {bytes.begin(), bytes.end()};
+}
+
+Reply refused(const S3Error& error) {
+    return {.code = error.status, .content_type = kXml, .error = error};
+}
 
 }  // namespace
 
@@ -264,10 +292,8 @@ private:
         // The client would read a body after HEAD as the start of the next response.
         if (reply->error && parser.get().method() != protocol::verb::head) {
             const std::string_view target = parser.get().target();
-            const auto xml = to_xml(*reply->error, target.substr(0, target.find('?')),
-                                    std::format("{:016X}", next_request_id_++));
-            const auto bytes = std::as_bytes(std::span(xml));
-            reply->body.assign(bytes.begin(), bytes.end());
+            reply->body = to_bytes(to_xml(*reply->error, target.substr(0, target.find('?')),
+                                          std::format("{:016X}", next_request_id_++)));
         }
         const bool all_read = parser.is_done();
         const bool keep = all_read && parser.keep_alive() && !stopping_;
@@ -290,7 +316,9 @@ private:
         if (!signature) co_return refused(signature.error());
         const auto claims = body_claims(request, *signature);
         if (!claims) co_return refused(claims.error());
-        const auto name = name_of(request.target());
+        const bool is_list = request.method() == protocol::verb::post;
+        const auto name =  // of an object, or of the bucket for a list of objects to delete
+            is_list ? bucket_to_delete_from(request.target()) : name_of(request.target());
         if (!name) co_return refused(name.error());
         if (request.method() == protocol::verb::get) {
             connection.answering = true;
@@ -318,7 +346,11 @@ private:
             co_return Reply{status::partial_content, std::move(bytes), std::move(etag),
                             std::move(content_range)};
         }
-        if (request.method() != protocol::verb::put) co_return refused(errors::kNotImplemented);
+        if (!is_list && request.method() != protocol::verb::put) {
+            co_return refused(errors::kNotImplemented);
+        }
+        const auto max_size =
+            is_list ? std::min(kMaxListSize, options_.body_memory) : options_.body_memory;
         auto size = parser.content_length();
         // Without a Content-Length, HTTP sends the body in chunks of its own, which the parser
         // removes. The client must still say how large the object is, so that its memory can be
@@ -327,12 +359,12 @@ private:
             !size && beast::iequals(values_of(request, "transfer-encoding").value_or(""), "chunked");
         if (http_chunks && claims->chunks) {
             const auto object_size = claims->chunks->object_size;
-            if (object_size > options_.body_memory) co_return refused(errors::kEntityTooLarge);
+            if (object_size > max_size) co_return refused(errors::kEntityTooLarge);
             size = room_for_chunks(object_size);
             parser.body_limit(size);
         }
         if (!size) co_return refused(errors::kMissingContentLength);
-        if (*size > options_.body_memory) co_return refused(errors::kEntityTooLarge);
+        if (*size > max_size) co_return refused(errors::kEntityTooLarge);
         if (stopping_) co_return std::nullopt;
         if (!co_await body_memory_.take(*size, options_.memory_wait)) {
             if (stopping_) co_return std::nullopt;
@@ -355,6 +387,7 @@ private:
             const auto object =
                 open_body(std::as_writable_bytes(std::span(parser.get().body())), *claims);
             if (!object) return refused(object.error());
+            if (is_list) return delete_objects(*name, *object);
             auto etag = hex(digest(EVP_md5(), object->data(), object->size()));
             const auto saved = store_.put(*name, *object, etag);
             if (!saved) return refused(s3_error(saved.error()));
@@ -362,6 +395,36 @@ private:
         });
         parser.get().body() = {};  // free it before its reservation ends
         co_return reply;
+    }
+
+    // Runs on a worker, because it waits for the disk.
+    Reply delete_objects(const std::string& bucket, std::span<const std::byte> xml) {
+        auto list = parse_delete_list(xml);
+        if (!list) return refused(list.error());
+        std::vector<DeleteOutcome> outcomes;
+        std::vector<std::string> names;
+        for (auto& [key, has_condition] : list->entries) {
+            auto name = bucket + "/" + key;
+            std::optional<S3Error> error;
+            if (has_condition) {
+                error = errors::kNotImplemented;
+            } else if (name.size() > data::RecordFile::kMaxNameSize) {
+                error = errors::kKeyTooLong;
+            } else {
+                names.push_back(std::move(name));
+            }
+            outcomes.push_back({std::move(key), error});
+        }
+        if (!names.empty()) {
+            if (const auto removed = store_.remove_all(names); !removed) {
+                for (auto& outcome : outcomes) {
+                    if (!outcome.error) outcome.error = s3_error(removed.error());
+                }
+            }
+        }
+        return {.code = status::ok,
+                .body = to_bytes(to_xml(outcomes, list->quiet)),
+                .content_type = kXml};
     }
 
     asio::awaitable<Received> receive(Connection& connection, Parser& parser, auto is_complete) {
@@ -387,7 +450,9 @@ private:
         using Body = protocol::span_body<const char>;
         protocol::response<Body> response(reply.code, 11);
         response.body() = {reinterpret_cast<const char*>(reply.body.data()), reply.body.size()};
-        if (reply.error) response.set(protocol::field::content_type, "application/xml");
+        if (!reply.content_type.empty()) {
+            response.set(protocol::field::content_type, reply.content_type);
+        }
         if (!reply.etag.empty()) response.set(protocol::field::etag, '"' + reply.etag + '"');
         if (!reply.content_range.empty()) {
             response.set(protocol::field::content_range, reply.content_range);

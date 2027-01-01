@@ -176,12 +176,13 @@ bool is_md5_base64(std::string_view text) {
 
 std::expected<BodyClaims, S3Error> body_claims(const RequestHead& request, Signed signature) {
     const auto malformed = std::unexpected(errors::kInvalidArgument);
-    const bool put = request.method() == boost::beast::http::verb::put;
+    using boost::beast::http::verb;
+    const bool has_body = request.method() == verb::put || request.method() == verb::post;
     const std::string_view content = signature.content_sha256;
     BodyClaims claims;
 
     if (content.starts_with("STREAMING-")) {
-        if (!put) return malformed;
+        if (!has_body) return malformed;
         const bool signed_chunks = content == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" ||
                                    content == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
         if (!signed_chunks && content != "STREAMING-UNSIGNED-PAYLOAD-TRAILER") {
@@ -196,7 +197,7 @@ std::expected<BodyClaims, S3Error> body_claims(const RequestHead& request, Signe
     } else if (content != "UNSIGNED-PAYLOAD") {
         return malformed;
     }
-    if (!put) return claims;
+    if (!has_body) return claims;
 
     // Any other encoding would have to be kept with the object, and sent with it on a GET.
     const auto encoding = values_of(request, "content-encoding");

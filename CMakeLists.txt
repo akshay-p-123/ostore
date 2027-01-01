@@ -45,15 +45,17 @@ target_link_libraries(store PUBLIC data metadata)
 
 # Boost's headers are installed by tools/dev/Dockerfile.
 find_package(OpenSSL REQUIRED)
+find_package(EXPAT REQUIRED)
 add_library(http
   src/http/body.cc
+  src/http/delete_objects.cc
   src/http/digest.cc
   src/http/s3_error.cc
   src/http/server.cc
   src/http/signature.cc)
 target_include_directories(http PUBLIC src)
 target_compile_options(http PRIVATE -Wall -Wextra -Wconversion -Werror)
-target_link_libraries(http PUBLIC store PRIVATE OpenSSL::Crypto)
+target_link_libraries(http PUBLIC store PRIVATE EXPAT::EXPAT OpenSSL::Crypto)
 if(OSTORE_SANITIZE STREQUAL "thread")
   # The data race checker does not understand memory fences. Without Asio's fences it still checks
   # everything, and would report any code that needs them.

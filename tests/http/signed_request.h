@@ -88,7 +88,7 @@ struct Request {
     std::string head() const {
         std::string text = method + " " + target + " HTTP/1.1\r\n";
         for (const auto& [name, value] : headers) text += name + ": " + value + "\r\n";
-        if (method == "PUT" && !headers.contains("transfer-encoding")) {
+        if ((method == "PUT" || method == "POST") && !headers.contains("transfer-encoding")) {
             text += "content-length: " + std::to_string(announced_size.value_or(body.size())) + "\r\n";
         }
         return text + more_lines + "\r\n";

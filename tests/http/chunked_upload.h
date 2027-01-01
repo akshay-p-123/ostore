@@ -74,6 +74,7 @@ struct UploadOptions {
     std::optional<std::string> trailer = {};  // sent and signed instead of the right one
     std::string trailer_end = "\r\n";
     std::map<std::string, std::optional<std::string>> headers = {};  // no value: leave it out
+    std::string method = "PUT";
 };
 
 // HTTP has chunks of its own, for a body whose size is not known when it starts. They say nothing
@@ -96,7 +97,7 @@ inline Upload chunked_upload(const std::string& target, const UploadOptions& opt
     const bool with_trailer = options.format != kSignedChunks;
     const auto trailer_name = "x-amz-checksum-" + options.checksum_kind;
 
-    Request request{.method = "PUT",
+    Request request{.method = options.method,
                     .target = target,
                     .headers = {{"content-encoding", "aws-chunked"},
                                 {"x-amz-content-sha256", options.format},

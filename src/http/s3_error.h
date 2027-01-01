@@ -30,7 +30,7 @@ inline constexpr S3Error kContentSha256Mismatch{
     bad_request, "XAmzContentSHA256Mismatch",
     "The x-amz-content-sha256 header does not match the data received."};
 inline constexpr S3Error kEntityTooLarge{bad_request, "EntityTooLarge",
-                                         "The object is larger than this server accepts."};
+                                         "The body is larger than this server accepts."};
 inline constexpr S3Error kInternalError{internal_server_error, "InternalError",
                                         "The server failed to handle the request."};
 inline constexpr S3Error kInvalidAccessKeyId{forbidden, "InvalidAccessKeyId",
@@ -44,6 +44,11 @@ inline constexpr S3Error kInvalidRange{range_not_satisfiable, "InvalidRange",
 inline constexpr S3Error kInvalidRequest{bad_request, "InvalidRequest",
                                          "The request or its body is malformed."};
 inline constexpr S3Error kInvalidUri{bad_request, "InvalidURI", "The path is not valid."};
+inline constexpr S3Error kKeyTooLong{bad_request, "KeyTooLongError",
+                                     "The name of the object is too long."};
+inline constexpr S3Error kMalformedXml{
+    bad_request, "MalformedXML",
+    "The XML is broken, or is not a list of 1 to 1000 objects to delete."};
 inline constexpr S3Error kMissingContentLength{length_required, "MissingContentLength",
                                                "The size of the object is missing."};
 inline constexpr S3Error kMissingSecurityHeader{bad_request, "MissingSecurityHeader",

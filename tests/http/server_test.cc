@@ -1641,8 +1641,8 @@ struct S3Error {
     std::string request_id;
 };
 
-// Returns nothing if the response is not an error as S3 describes it.
-std::optional<S3Error> error_in(const Response& response) {
+// Returns nothing if the body is not XML that every client can read.
+std::optional<boost::property_tree::ptree> xml_in(const Response& response) {
     if (response.header("Content-Type") != "application/xml") return std::nullopt;
     if (!is_xml_text(response.body)) return std::nullopt;
     // The parser below accepts an "&" that starts no escape, but XML does not.
@@ -1657,7 +1657,18 @@ std::optional<S3Error> error_in(const Response& response) {
         std::istringstream text(response.body);
         boost::property_tree::ptree xml;
         boost::property_tree::read_xml(text, xml);
-        const auto value = [&](const char* name) { return xml.get<std::string>(name); };
+        return xml;
+    } catch (const boost::property_tree::ptree_error&) {
+        return std::nullopt;
+    }
+}
+
+// Returns nothing if the response is not an error as S3 describes it.
+std::optional<S3Error> error_in(const Response& response) {
+    const auto xml = xml_in(response);
+    if (!xml) return std::nullopt;
+    try {
+        const auto value = [&](const char* name) { return xml->get<std::string>(name); };
         return S3Error{value("Error.Code"), value("Error.Message"), value("Error.Resource"),
                        value("Error.RequestId")};
     } catch (const boost::property_tree::ptree_error&) {
@@ -1803,6 +1814,330 @@ TEST_F(ServerTest, ErrorForAHeadRequestHasNoBody) {
     EXPECT_EQ(response->status, 501U);
     ASSERT_TRUE(client.send(get_request("/bucket/x")));
     expect_response(client, "hello");
+}
+
+using NameList = std::vector<std::string>;
+
+// The names are escaped as XML needs it, and not like in a URL.
+std::string xml_escape(std::string_view text) {
+    std::string escaped;
+    for (const char c : text) {
+        switch (c) {
+            case '&': escaped += "&amp;"; break;
+            case '<': escaped += "&lt;"; break;
+            case '>': escaped += "&gt;"; break;
+            case '\r': escaped += "&#13;"; break;  // a plain one is read as a line feed
+            default: escaped += c;
+        }
+    }
+    return escaped;
+}
+std::string entry(const std::string& name, const std::string& more = "") {
+    return "<Object><Key>" + xml_escape(name) + "</Key>" + more + "</Object>";
+}
+std::string delete_xml(const NameList& names, const std::string& more = "") {
+    std::string xml = "<Delete>";
+    for (const auto& name : names) xml += entry(name);
+    return xml + more + "</Delete>";
+}
+Request delete_request(const std::string& xml, const std::string& target = "/bucket?delete") {
+    return sign({.method = "POST", .target = target, .body = xml});
+}
+
+struct DeleteResult {
+    std::multiset<std::string> deleted;
+    std::multimap<std::string, std::string> errors;  // name and code
+    bool operator==(const DeleteResult&) const = default;
+};
+void PrintTo(const DeleteResult& result, std::ostream* out) {
+    for (const auto& name : result.deleted) *out << "deleted " << name << "; ";
+    for (const auto& [name, code] : result.errors) *out << code << " for " << name << "; ";
+}
+
+// Returns nothing if the response is not a result as S3 describes it.
+std::optional<DeleteResult> result_in(const Response& response) {
+    if (response.status != 200 || response.body.contains('\r')) return std::nullopt;
+    const auto xml = xml_in(response);
+    if (!xml) return std::nullopt;
+    try {
+        DeleteResult result;
+        for (const auto& [tag, value] : xml->get_child("DeleteResult")) {
+            if (tag == "Deleted") {
+                result.deleted.insert(value.get<std::string>("Key"));
+            } else if (tag == "Error") {
+                if (value.get<std::string>("Message").empty()) return std::nullopt;
+                result.errors.emplace(value.get<std::string>("Key"),
+                                      value.get<std::string>("Code"));
+            } else if (tag != "<xmlattr>") {
+                return std::nullopt;
+            }
+        }
+        return result;
+    } catch (const boost::property_tree::ptree_error&) {
+        return std::nullopt;
+    }
+}
+
+class DeleteObjectsTest : public ServerTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(ServerTest::SetUp());
+        ASSERT_NO_FATAL_FAILURE(start());
+        ASSERT_NO_FATAL_FAILURE(save({"bucket/a", "bucket/b", "bucket/other"}));
+    }
+    void save(const NameList& names) {
+        const std::string text = "hello";
+        for (const auto& name : names) {
+            ASSERT_TRUE(store->put(name, std::as_bytes(std::span(text)), "tag")) << name;
+        }
+    }
+    void expect_result(const Request& request, const DeleteResult& expected) {
+        const auto response = Client(server->port()).request(request.bytes());
+        ASSERT_TRUE(response);
+        const auto result = result_in(*response);
+        ASSERT_TRUE(result) << response->status << " " << response->body;
+        EXPECT_EQ(*result, expected);
+    }
+    // Also checks that nothing was deleted, and that the server still answers.
+    void expect_refused(const std::string& request, unsigned status, const std::string& code) {
+        const auto response = Client(server->port()).request(request);
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, status);
+        const auto error = error_in(*response);
+        ASSERT_TRUE(error) << response->body;
+        EXPECT_EQ(error->code, code);
+        EXPECT_TRUE(is_stored("bucket/a"));
+        EXPECT_TRUE(is_stored("bucket/b"));
+    }
+};
+
+TEST_F(DeleteObjectsTest, NamesInTheListAreDeletedAndOthersStay) {
+    expect_result(delete_request(delete_xml({"a", "b"})), {.deleted = {"a", "b"}, .errors = {}});
+    EXPECT_FALSE(is_stored("bucket/a"));
+    EXPECT_FALSE(is_stored("bucket/b"));
+    EXPECT_TRUE(is_stored("bucket/other"));
+}
+
+// Clients differ in how they write the target and the XML.
+TEST_F(DeleteObjectsTest, OtherWaysToWriteTheSameRequestWork) {
+    const NameList bodies = {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" + entry("a") + "</Delete>",
+        "<Delete>\n  <Object>\n    <Key>a</Key>\n  </Object>\n</Delete>\n",
+        "<Delete><!-- comment --><Object><Key><![CDATA[a]]></Key></Object></Delete>"};
+    for (const std::string target : {"/bucket?delete", "/bucket/?delete", "/bucket?delete="}) {
+        for (const auto& body : bodies) {
+            SCOPED_TRACE(target + " " + body);
+            ASSERT_NO_FATAL_FAILURE(save({"bucket/a"}));
+            expect_result(delete_request(body, target), {.deleted = {"a"}, .errors = {}});
+            EXPECT_FALSE(is_stored("bucket/a"));
+        }
+    }
+}
+
+TEST_F(DeleteObjectsTest, ListSignedByCurlIsDeleted) {
+    const auto file = (directory / "curl-list").string();
+    std::ofstream(file) << delete_xml({"a"});
+    EXPECT_EQ(curl("-X POST --data-binary '@" + file + "'", "/bucket?delete="), "200");
+    EXPECT_FALSE(is_stored("bucket/a"));
+}
+
+// A client whose response got lost sends the same request again.
+TEST_F(DeleteObjectsTest, MissingNamesAreReportedAsDeleted) {
+    const auto request = delete_request(delete_xml({"a", "missing", "a"}));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        expect_result(request, {.deleted = {"a", "a", "missing"}, .errors = {}});
+        EXPECT_FALSE(is_stored("bucket/a"));
+    }
+}
+
+TEST_F(DeleteObjectsTest, NothingIsReportedBeforeTheDeletesAreFlushed) {
+    pause_flushes();
+    const auto before = disk.flushes_started();
+    Client client(server->port());
+    ASSERT_TRUE(client.send(delete_request(delete_xml({"a", "b"})).bytes()));
+    ASSERT_TRUE(until([&] { return disk.flushes_started() > before; }));
+    EXPECT_FALSE(client.receive(300ms));
+    release_flushes();
+    const auto response = client.receive();
+    ASSERT_TRUE(response);
+    EXPECT_EQ(result_in(*response), (DeleteResult{.deleted = {"a", "b"}, .errors = {}}));
+}
+
+TEST_F(DeleteObjectsTest, FailedDeletesAreListedWithAnError) {
+    disk.fail_flush(disk.flushes_started() + 1);
+    expect_result(delete_request(delete_xml({"a", "b"})),
+                  {.deleted = {}, .errors = {{"a", "InternalError"}, {"b", "InternalError"}}});
+    EXPECT_TRUE(is_stored("bucket/a"));
+    EXPECT_TRUE(is_stored("bucket/b"));
+}
+
+// Deleting it anyway could delete a version that the client wants to keep.
+TEST_F(DeleteObjectsTest, EntryWithAVersionOrAConditionIsNotDeleted) {
+    for (const std::string more :
+         {"<VersionId>1</VersionId>", "<ETag>\"tag\"</ETag>", "<Size>5</Size>",
+          "<LastModifiedTime>Wed, 30 Nov 2011 03:39:05 GMT</LastModifiedTime>"}) {
+        SCOPED_TRACE(more);
+        ASSERT_NO_FATAL_FAILURE(save({"bucket/b"}));
+        expect_result(delete_request("<Delete>" + entry("a", more) + entry("b") + "</Delete>"),
+                      {.deleted = {"b"}, .errors = {{"a", "NotImplemented"}}});
+        EXPECT_TRUE(is_stored("bucket/a"));
+        EXPECT_FALSE(is_stored("bucket/b"));
+    }
+}
+
+TEST_F(DeleteObjectsTest, NameThatIsTooLongDoesNotStopTheOthers) {
+    const std::string too_long(70'000, 'n');
+    expect_result(delete_request(delete_xml({"a", too_long})),
+                  {.deleted = {"a"}, .errors = {{too_long, "KeyTooLongError"}}});
+    EXPECT_FALSE(is_stored("bucket/a"));
+}
+
+TEST_F(DeleteObjectsTest, QuietListsOnlyErrors) {
+    const auto with_error = entry("a", "<VersionId>1</VersionId>") + entry("b");
+    const std::string quiet = "<Quiet>true</Quiet>";
+    for (const auto& body : {quiet + with_error, with_error + quiet}) {
+        ASSERT_NO_FATAL_FAILURE(save({"bucket/b"}));
+        expect_result(delete_request("<Delete>" + body + "</Delete>"),
+                      {.deleted = {}, .errors = {{"a", "NotImplemented"}}});
+        EXPECT_FALSE(is_stored("bucket/b"));
+    }
+    expect_result(delete_request(delete_xml({"a"}, quiet)), {});
+    EXPECT_FALSE(is_stored("bucket/a"));
+    expect_result(delete_request(delete_xml({"b"}, "<Quiet>false</Quiet>")),
+                  {.deleted = {"b"}, .errors = {}});
+}
+
+TEST_F(DeleteObjectsTest, AThousandNamesAreAcceptedAndOneMoreIsNot) {
+    NameList names = {"a"};
+    while (names.size() < 1000) names.push_back("name-" + std::to_string(names.size()));
+    names.push_back("b");
+    expect_refused(delete_request(delete_xml(names)).bytes(), 400, "MalformedXML");
+    names.erase(names.end() - 2);
+    ASSERT_EQ(names.size(), 1000U);
+    expect_result(delete_request(delete_xml(names)),
+                  {.deleted = {names.begin(), names.end()}, .errors = {}});
+    EXPECT_FALSE(is_stored("bucket/a"));
+    EXPECT_FALSE(is_stored("bucket/b"));
+}
+
+// Each of these names "a" before the mistake, if it can.
+TEST_F(DeleteObjectsTest, NothingIsDeletedIfTheXmlIsWrong) {
+    const auto a = entry("a");
+    std::string nested = "<Delete>" + a;
+    for (int i = 0; i < 200'000; ++i) nested += "<a>";
+    const NameList bodies = {
+        "",
+        "nonsense",
+        "<Delete>" + a,                                            // cut off
+        "<Delete>" + a + "<Object><Key>b</X></Object></Delete>",   // wrong end tag
+        "<Delete>" + a + "<Object><Key>b&c</Key></Object></Delete>",
+        "<Delete>" + a + "<Object><Key>\xFF\xFE</Key></Object></Delete>",
+        "<Delete>" + a + "<Object><Key>&#1;</Key></Object></Delete>",
+        delete_xml({"a"}) + delete_xml({"b"}),                     // two documents
+        "<Delete></Delete>",
+        "<Remove>" + a + "</Remove>",
+        "<Delete>" + a + "<Object></Object></Delete>",             // no name
+        "<Delete>" + a + "<Object><Key></Key></Object></Delete>",  // empty name
+        "<Delete>" + a + "<Object><Key>b</Key><Key>c</Key></Object></Delete>",
+        "<Delete>" + a + "<Object><Key>b<Key>c</Key></Key></Object></Delete>",
+        "<Delete>" + a + "<Key>b</Key></Delete>",                  // outside an object
+        "<Delete>" + a + "text</Delete>",
+        "<Delete>" + a + entry("b", "<OnlyIf>x</OnlyIf>") + "</Delete>",
+        delete_xml({"a"}, "<Quiet>maybe</Quiet>"),
+        nested,
+        "<!DOCTYPE Delete>" + delete_xml({"a"}),
+        "<!DOCTYPE Delete [<!ENTITY e \"a\">]><Delete><Object><Key>&e;</Key></Object></Delete>"};
+    for (const auto& body : bodies) {
+        SCOPED_TRACE(body.substr(0, 120));
+        expect_refused(delete_request(body).bytes(), 400, "MalformedXML");
+    }
+}
+
+TEST_F(DeleteObjectsTest, NothingIsDeletedIfTheBodyIsNotWhatWasSent) {
+    const auto with = [](const std::string& name, const std::string& value) {
+        return sign({.method = "POST",
+                     .target = "/bucket?delete",
+                     .headers = {{name, value}},
+                     .body = delete_xml({"a"})})
+            .bytes();
+    };
+    auto changed = delete_request(delete_xml({"other"}));
+    changed.body = delete_xml({"a"});
+    changed.announced_size = changed.body.size();
+    expect_refused(changed.bytes(), 400, "XAmzContentSHA256Mismatch");
+    expect_refused(with("content-md5", content_md5("other")), 400, "BadDigest");
+    expect_refused(with("x-amz-checksum-crc32", checksum("crc32", "other")), 400, "BadDigest");
+    const Request unsigned_list{
+        .method = "POST", .target = "/bucket?delete", .body = delete_xml({"a"})};
+    expect_refused(sign(unsigned_list, {.secret = "other"}).bytes(), 403, "SignatureDoesNotMatch");
+    const auto md5 = content_md5(delete_xml({"a"}));
+    EXPECT_EQ(status_of(with("content-md5", md5)), 200U);
+    EXPECT_FALSE(is_stored("bucket/a"));
+}
+
+TEST_F(DeleteObjectsTest, ListCanArriveInChunks) {
+    const auto xml = delete_xml({"a"});
+    const UploadOptions options{.format = kSignedChunksAndTrailer,
+                                .data = {xml.substr(0, 20), xml.substr(20)},
+                                .method = "POST"};
+    auto changed = chunked_upload("/bucket?delete", options);
+    changed.chunks[0][changed.chunks[0].find("\r\n") + 2] = 'z';
+    expect_refused(changed.bytes(), 403, "SignatureDoesNotMatch");
+    const auto list = chunked_upload("/bucket?delete", options).bytes();
+    const auto response = Client(server->port()).request(list);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(result_in(*response), (DeleteResult{.deleted = {"a"}, .errors = {}}));
+    EXPECT_FALSE(is_stored("bucket/a"));
+}
+
+// Reading the XML makes copies of the names, which the memory for bodies does not include.
+TEST_F(DeleteObjectsTest, ListThatIsFarTooLargeIsRefusedBeforeItArrives) {
+    Request request{.method = "POST",
+                    .target = "/bucket?delete",
+                    .headers = {{"x-amz-content-sha256", kUnsignedPayload}},
+                    .announced_size = 16 * 1024 * 1024 + 1};
+    expect_refused(sign(request).head(), 400, "EntityTooLarge");
+}
+
+// The parser can hand over a name in pieces. A lost piece could name another object.
+TEST_F(DeleteObjectsTest, UnusualNamesAreReadAndWrittenBackWhole) {
+    NameList names = {"a&b<c", "c",     "]]>",      "\"'",     " spaces ", "two\nlines", "\rx\r\n",
+                      "a%20b", "a+b?c", "/slashes", "../up/x", "</Key>",   "&amp;"};
+    names.insert(names.end(), kUnusualNames.begin(), kUnusualNames.end());
+    for (const auto& name : names) {
+        SCOPED_TRACE(name);
+        // All others must stay, so each name is deleted on its own.
+        NameList all;
+        for (const auto& each : names) all.push_back("bucket/" + each);
+        ASSERT_NO_FATAL_FAILURE(save(all));
+        expect_result(delete_request(delete_xml({name})), {.deleted = {name}, .errors = {}});
+        for (const auto& each : names) EXPECT_EQ(is_stored("bucket/" + each), each != name) << each;
+    }
+}
+
+TEST_F(DeleteObjectsTest, OnlyNamesInTheBucketOfTheTargetAreDeleted) {
+    ASSERT_NO_FATAL_FAILURE(save({"a", "second/a", "bucket/second/a"}));
+    expect_result(delete_request(delete_xml({"a", "second/a"})),
+                  {.deleted = {"a", "second/a"}, .errors = {}});
+    EXPECT_FALSE(is_stored("bucket/a"));
+    EXPECT_FALSE(is_stored("bucket/second/a"));
+    EXPECT_TRUE(is_stored("a"));
+    EXPECT_TRUE(is_stored("second/a"));
+}
+
+// Each of these asks for something else, or names no bucket.
+TEST_F(DeleteObjectsTest, OtherPostRequestsDeleteNothing) {
+    ASSERT_NO_FATAL_FAILURE(save({"a", "bucket/x/a"}));
+    for (const std::string target :
+         {"/bucket", "/bucket?uploads", "/bucket?delete&versionId=1",
+          "/bucket/x?delete", "/?delete"}) {
+        SCOPED_TRACE(target);
+        const auto status = status_of(delete_request(delete_xml({"a"}), target).bytes());
+        EXPECT_GE(status, 400U);
+        EXPECT_LE(status, 501U);
+        for (const std::string name : {"a", "bucket/a", "bucket/x/a"}) EXPECT_TRUE(is_stored(name));
+    }
 }
 
 }  // namespace
