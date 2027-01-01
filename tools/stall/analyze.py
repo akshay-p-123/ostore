@@ -50,5 +50,14 @@ for s, d in stalls:
     row(f"  stall at {s:.1f}", [p for p in puts if s <= p["at"] < s + d])
     print(f"    given up within 15 s of its start: {sum(s <= t < s + 15 for t in lost.values())}")
 print(f"failed calls logged: {failed_calls}; objects lost for good: {len(lost)}")
+if stalls:
+    ends = [s for s, _ in stalls[1:]] + [float("inf")]
+    print(f"stalls with a loss: {sum(any(s <= t < e for t in lost.values()) for (s, _), e in zip(stalls, ends))} of {len(stalls)}")
+    first, stored = {}, {}
+    for p in puts:
+        first.setdefault(p["name"], p["at"])
+        if p["status"] == 200: stored[p["name"]] = p["at"] + p["took"]
+    waits = sorted(stored[n] - t for n, t in first.items() if n in stored and any(s <= t < s + d for s, d in stalls))
+    if waits: print(f"time until stored, for {len(waits)} objects first sent in a stall: median {waits[len(waits)//2]:.2f} s, longest {waits[-1]:.2f} s")
 slow = sorted(p["took"] for p in puts if p["status"] == 200)
 if slow: print(f"time of PUTs with a 200: median {slow[len(slow)//2]:.3f} s, 99% {slow[len(slow)*99//100]:.3f} s, longest {slow[-1]:.3f} s")

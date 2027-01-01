@@ -1,7 +1,7 @@
 // The server, with flushes of data files that can be stalled. For measuring what clients do when
 // the disk pauses.
-//   stall_server DIRECTORY PORT BODY_MEMORY_MIB STALL_MS
-// SIGUSR1 starts a stall of STALL_MS. SIGTERM and SIGINT stop the server.
+//   stall_server DIRECTORY PORT BODY_MEMORY_MIB STALL_MS WAIT_MS
+// WAIT_MS is how long a PUT may wait for body memory. SIGUSR1 starts a stall of STALL_MS. SIGTERM and SIGINT stop the server.
 
 #include <pthread.h>
 
@@ -61,9 +61,9 @@ double now() {
 int main(int argc, char** argv) {
     const char* const id = std::getenv("OSTORE_ACCESS_KEY_ID");
     const char* const secret = std::getenv("OSTORE_SECRET_ACCESS_KEY");
-    if (argc != 5 || id == nullptr || secret == nullptr) {
-        std::println(stderr, "usage: stall_server DIRECTORY PORT BODY_MEMORY_MIB STALL_MS, with "
-                             "OSTORE_ACCESS_KEY_ID and OSTORE_SECRET_ACCESS_KEY set");
+    if (argc != 6 || id == nullptr || secret == nullptr) {
+        std::println(stderr, "usage: stall_server DIRECTORY PORT BODY_MEMORY_MIB STALL_MS WAIT_MS, "
+                             "with OSTORE_ACCESS_KEY_ID and OSTORE_SECRET_ACCESS_KEY set");
         return 2;
     }
     const std::chrono::milliseconds stall(std::stoll(argv[4]));
@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
     options.address = "0.0.0.0";
     options.port = static_cast<std::uint16_t>(std::stoul(argv[2]));
     options.body_memory = std::stoull(argv[3]) << 20;
+    options.memory_wait = std::chrono::milliseconds(std::stoll(argv[5]));
     options.access_key_id = id;
     options.secret_access_key = secret;
     const auto server = http::Server::start(**store, options);
