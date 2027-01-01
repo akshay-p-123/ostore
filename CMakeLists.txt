@@ -62,6 +62,10 @@ if(OSTORE_SANITIZE STREQUAL "thread")
   target_compile_definitions(http PRIVATE BOOST_ASIO_DISABLE_FENCED_BLOCK)
 endif()
 
+add_executable(ostore_server src/server_main.cc)
+target_compile_options(ostore_server PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(ostore_server PRIVATE http)
+
 # Our own LSM tree. The store does not use it: it is kept to compare with RocksDB.
 add_library(lsm
   bench/lsm/file.cc
@@ -95,6 +99,9 @@ add_executable(http_test tests/http/server_test.cc)
 target_compile_options(http_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(http_test PRIVATE http OpenSSL::Crypto GTest::gtest_main)
 gtest_discover_tests(http_test)
+
+add_test(NAME server_program
+  COMMAND ${CMAKE_SOURCE_DIR}/tests/program/server_program_test.sh $<TARGET_FILE:ostore_server>)
 
 add_executable(lsm_test
   tests/lsm/manifest_test.cc
