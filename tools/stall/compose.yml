@@ -24,15 +24,7 @@ services:
       # The key that the brokers sign with, from docker-compose.s3-local.yml.
       OSTORE_ACCESS_KEY_ID: minioadmin
       OSTORE_SECRET_ACCESS_KEY: minioadmin
-    command:
-      - /build/release/${SERVER_PROGRAM:-ostore_server}
-      - /data
-      - --address
-      - 0.0.0.0
-      - --port
-      - "9000"
-      - --body-memory-mib
-      - "${BODY_MEMORY_MIB:-1024}"
+    command: ${SERVER_COMMAND:-/build/release/ostore_server /data --address 0.0.0.0 --port 9000}
     volumes:
       - ostore-build:/build:ro
       - objects:/data

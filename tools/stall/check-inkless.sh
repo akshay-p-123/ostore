@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Part 1 of experiment 006: writes records through Inkless, reads them back after a restart of the
+# Writes records through Inkless, reads them back after a restart of the
 # brokers so that nothing is cached, compares them, and then deletes them.
 # usage: check-inkless.sh OUTPUT_DIR
 set -euo pipefail
