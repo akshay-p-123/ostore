@@ -66,6 +66,11 @@ std::string put_request(const std::string& path, const std::string& body) {
 std::string get_request(const std::string& path) {
     return sign({.method = "GET", .target = path}).bytes();
 }
+// A client can send its headers with "Expect: 100-continue", and its body once the server says 100.
+Request expecting(Request request) {
+    request.more_lines = "Expect: 100-continue\r\n";  // not signed, like the AWS SDK for Java
+    return request;
+}
 
 struct Response {
     unsigned status;
@@ -280,6 +285,44 @@ TEST_F(ServerTest, RequestsThatAreNotSupportedYetAreRefused) {
               411U);
     EXPECT_EQ(status_of("nonsense\r\n\r\n"), 400U);
     EXPECT_EQ(status_of(get_request("/bucket/x")), 404U);
+}
+
+// Headers that ask for a copy, or to save the object only under a condition. Storing the body anyway
+// would replace an object that the client wants to keep.
+TEST_F(ServerTest, CopiesAndConditionalPutsAreRefusedAndChangeNothing) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(status_of(put_request("/bucket/x", "old")), 200U);
+    const auto etag = store->get("bucket/x").value().value().etag;
+    const std::vector<std::pair<std::string, std::string>> headers = {
+        {"x-amz-copy-source", "/bucket/other"},
+        {"if-none-match", "*"},
+        {"if-match", "\"" + etag + "\""},
+        {"if-match", "\"" + std::string(32, '0') + "\""},
+    };
+    for (const auto& header : headers) {
+        SCOPED_TRACE(header.first + ": " + header.second);
+        const std::string body = header.first == "x-amz-copy-source" ? "" : "new";
+        for (const std::string target : {"/bucket/x", "/bucket/unknown"}) {
+            const auto put =
+                sign({.method = "PUT", .target = target, .headers = {header}, .body = body});
+            EXPECT_EQ(status_of(put.bytes()), 501U);
+            // Refused before the client is told to send its body.
+            Client client(server->port());
+            ASSERT_TRUE(client.send(expecting(put).head()));
+            const auto response = client.receive(3s);
+            ASSERT_TRUE(response);
+            EXPECT_EQ(response->status, 501U);
+        }
+        const auto kept = Client(server->port()).request(get_request("/bucket/x"));
+        ASSERT_TRUE(kept);
+        EXPECT_EQ(kept->body, "old");
+        EXPECT_EQ(status_of(get_request("/bucket/unknown")), 404U);
+        // So that each header starts from the same state, even if the one before was not refused.
+        ASSERT_TRUE(store->put("bucket/x", std::as_bytes(std::span(std::string_view("old"))), etag));
+        ASSERT_TRUE(store->remove("bucket/unknown"));
+    }
+    EXPECT_EQ(status_of(put_request("/bucket/x", "new")), 200U);
+    EXPECT_EQ(Client(server->port()).request(get_request("/bucket/x"))->body, "new");
 }
 
 TEST_F(ServerTest, RequestsCanArriveOneByteAtATime) {
@@ -2173,11 +2216,6 @@ TEST_F(DeleteObjectsTest, OtherPostRequestsDeleteNothing) {
     }
 }
 
-// A client can send its headers with "Expect: 100-continue", and its body once the server says 100.
-Request expecting(Request request) {
-    request.more_lines = "Expect: 100-continue\r\n";  // not signed, like the AWS SDK for Java
-    return request;
-}
 Request expecting_put(const std::string& target, const std::string& body) {
     return expecting(sign({.method = "PUT", .target = target, .body = body}));
 }

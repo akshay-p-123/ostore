@@ -120,6 +120,13 @@ S3Error s3_error(const data::Error& error) {
     return error.code == ErrorCode::invalid ? errors::kInvalidArgument : errors::kInternalError;
 }
 
+// Whether a PUT asks for more than saving its body: to copy another object, or to save only under a
+// condition. A server that ignores these replaces objects that the client wants to keep.
+bool is_copy_or_conditional(const RequestHead& request) {
+    return request.count("x-amz-copy-source") > 0 || request.count("if-none-match") > 0 ||
+           request.count("if-match") > 0;
+}
+
 // Whether the client may hold back its body until it gets a 100. HTTP/1.0 does not have that.
 bool waits_for_permission(const RequestHead& request) {
     return request.version() >= 11 &&
@@ -360,6 +367,7 @@ private:
         if (!is_list && request.method() != protocol::verb::put) {
             co_return refused(errors::kNotImplemented);
         }
+        if (!is_list && is_copy_or_conditional(request)) co_return refused(errors::kNotImplemented);
         const auto max_size =
             is_list ? std::min(kMaxListSize, options_.body_memory) : options_.body_memory;
         auto size = parser.content_length();
