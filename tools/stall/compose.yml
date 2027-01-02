@@ -1,0 +1,45 @@
+# Overlay on Inkless's docker-compose.yml and docker-compose.s3-local.yml (release 0.53).
+# Runs our server in place of MinIO.
+name: ostore-stall
+
+services:
+  broker:
+    ports: !reset []
+    environment:
+      KAFKA_INKLESS_FILE_CLEANER_INTERVAL_MS: "${CLEANER_MS:-120000}"
+      KAFKA_INKLESS_FILE_CLEANER_RETENTION_PERIOD_MS: "${CLEANER_RETENTION_MS:-60000}"
+  broker2:
+    ports: !reset []
+    environment:
+      KAFKA_INKLESS_FILE_CLEANER_INTERVAL_MS: "${CLEANER_MS:-120000}"
+      KAFKA_INKLESS_FILE_CLEANER_RETENTION_PERIOD_MS: "${CLEANER_RETENTION_MS:-60000}"
+  postgres:
+    ports: !reset []
+
+  storage:
+    image: ostore-dev
+    init: true
+    ports: !reset []
+    environment:
+      # The key that the brokers sign with, from docker-compose.s3-local.yml.
+      OSTORE_ACCESS_KEY_ID: minioadmin
+      OSTORE_SECRET_ACCESS_KEY: minioadmin
+    command: ${SERVER_COMMAND:-/build/release/ostore_server /data --address 0.0.0.0 --port 9000}
+    volumes:
+      - ostore-build:/build:ro
+      - objects:/data
+
+  # Our server has no buckets to make: a bucket is the first part of an object's name.
+  create_bucket:
+    image: ostore-dev
+    entrypoint: !override ["true"]
+
+  # Kafka command-line clients, so load does not run inside a broker container.
+  client:
+    image: apache/kafka:4.0.0
+    entrypoint: ["sleep", "infinity"]
+
+volumes:
+  objects:
+  ostore-build:
+    external: true

@@ -33,10 +33,10 @@ using ostore::metadata::Location;
 using ostore::metadata::MetadataStore;
 
 // Every byte differs, so a byte in the wrong place shows.
-constexpr Entry kA{0x3132333435363738,
-                   Location{0x0102030405060708, {0x1112131415161718, 0x2122232425262728}}};
-constexpr Entry kB{0x3132333435363739, Location{7, {0, 100}}};
-constexpr Entry kDeleted{0x4142434445464748, std::nullopt};
+const Entry kA{0x3132333435363738,
+                   Location{0x0102030405060708, {0x1112131415161718, 0x2122232425262728}, "tag-a"}};
+const Entry kB{0x3132333435363739, Location{7, {0, 100}, std::string(255, 'e')}};
+const Entry kDeleted{0x4142434445464748, std::nullopt};
 
 [[nodiscard]] bool eventually(const std::function<bool()>& condition) {
     const auto deadline = std::chrono::steady_clock::now() + 10s;

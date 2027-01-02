@@ -56,8 +56,8 @@ class RecordFileTest : public testing::Test {
 protected:
     void SetUp() override {
         const auto file = make_file(disk);
-        x = {{1, "x"}, file->append({1, "x"}, filled(100, 1)).value()};
-        y = {{2, "y"}, file->append({2, "y"}, filled(5000, 2)).value()};
+        x = {{1, "x", "tag-x"}, file->append({1, "x", "tag-x"}, filled(100, 1)).value()};
+        y = {{2, "y", "tag-y"}, file->append({2, "y", "tag-y"}, filled(5000, 2)).value()};
         contents = disk.durable();
     }
 
@@ -69,18 +69,18 @@ protected:
 TEST_F(RecordFileTest, ScanFindsEveryAcknowledgedChange) {
     SimulatedDisk other;
     const auto file = make_file(other);
-    const auto put = file->append({7, "a"}, filled(5000, 1));
-    const auto empty = file->append({8, "empty"}, {});
-    const auto removed = file->append({9, "a", true}, {});
+    const auto put = file->append({7, "a", "tag-a"}, filled(5000, 1));
+    const auto empty = file->append({8, "empty", "tag-empty"}, {});
+    const auto removed = file->append({9, "a", "", true}, {});
     ASSERT_TRUE(put && empty && removed);
     EXPECT_EQ(file->read(*put, {0, 5000}).value(), filled(5000, 1));
     EXPECT_EQ(file->read(*empty, {0, 0}).value(), Bytes());
 
     const auto found = scan_after_restart(other.durable());
     ASSERT_TRUE(found);
-    EXPECT_EQ(found->records, (std::vector<FoundRecord>{{{7, "a"}, *put},
-                                                        {{8, "empty"}, *empty},
-                                                        {{9, "a", true}, *removed}}));
+    EXPECT_EQ(found->records, (std::vector<FoundRecord>{{{7, "a", "tag-a"}, *put},
+                                                        {{8, "empty", "tag-empty"}, *empty},
+                                                        {{9, "a", "", true}, *removed}}));
     EXPECT_TRUE(found->suspects.empty());
     EXPECT_FALSE(found->read_error);
 }
@@ -88,18 +88,18 @@ TEST_F(RecordFileTest, ScanFindsEveryAcknowledgedChange) {
 TEST(RecordFile, HalfWrittenRecordIsNotRestoredButALaterOneIs) {
     SimulatedDisk disk;
     const auto file = make_file(disk);
-    const auto first = file->append({1, "first"}, filled(10, 1));
+    const auto first = file->append({1, "first", "tag-first"}, filled(10, 1));
     ASSERT_TRUE(first);
     const auto x_start = disk.durable().size();
     disk.pause_write_at(x_start);
     auto x = std::async(std::launch::async,
-                        [&] { return file->append({2, "x"}, filled(20000, 2)); });
+                        [&] { return file->append({2, "x", "tag-x"}, filled(20000, 2)); });
     const auto deadline = std::chrono::steady_clock::now() + 10s;
     while (!disk.write_is_paused() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
     }
     const bool paused = disk.write_is_paused();
-    const auto y = file->append({3, "y"}, filled(10, 3));
+    const auto y = file->append({3, "y", "tag-y"}, filled(10, 3));
     const auto contents = disk.durable();  // power is lost here
     disk.release_write();
     EXPECT_TRUE(x.get());
@@ -109,7 +109,7 @@ TEST(RecordFile, HalfWrittenRecordIsNotRestoredButALaterOneIs) {
     const auto found = scan_after_restart(contents);
     ASSERT_TRUE(found);
     EXPECT_EQ(found->records,
-              (std::vector<FoundRecord>{{{1, "first"}, *first}, {{3, "y"}, *y}}));
+              (std::vector<FoundRecord>{{{1, "first", "tag-first"}, *first}, {{3, "y", "tag-y"}, *y}}));
     ASSERT_EQ(found->suspects.size(), 1u);
     EXPECT_EQ(found->suspects[0].range.offset, x_start);
 }
@@ -128,7 +128,7 @@ TEST_F(RecordFileTest, HoleLeftByAnUnfinishedAppendIsPassed) {
 // The start of X is damaged, so the scan has to look for the next record inside X's bytes.
 TEST(RecordFile, ObjectThatLooksLikeARecordIsNotRestored) {
     SimulatedDisk other;
-    const auto fake = make_file(other, kOtherId)->append({99, "fake"}, filled(10, 9));
+    const auto fake = make_file(other, kOtherId)->append({99, "fake", "tag-fake"}, filled(10, 9));
     ASSERT_TRUE(fake);
     const auto all = other.durable();
     const Bytes fake_record(
@@ -137,19 +137,19 @@ TEST(RecordFile, ObjectThatLooksLikeARecordIsNotRestored) {
     SimulatedDisk disk;
     const auto file = make_file(disk);
     // A name of the same length, to learn where in a block the bytes of "x" will start.
-    const auto probe = file->append({1, "p"}, filled(10, 1));
+    const auto probe = file->append({1, "p", "tag-p"}, filled(10, 1));
     ASSERT_TRUE(probe);
     Bytes object = filled(RecordFile::kAlignment - probe->offset % RecordFile::kAlignment, 5);
     object.insert(object.end(), fake_record.begin(), fake_record.end());
-    const auto x = file->append({2, "x"}, object);
-    const auto y = file->append({3, "y"}, filled(10, 3));
+    const auto x = file->append({2, "x", "tag-x"}, object);
+    const auto y = file->append({3, "y", "tag-y"}, filled(10, 3));
     ASSERT_TRUE(x && y);
 
     auto contents = disk.durable();
     flip(contents, record_start(*x));
     const auto found = scan_after_restart(contents);
     ASSERT_TRUE(found);
-    EXPECT_EQ(found->records, (std::vector<FoundRecord>{{{1, "p"}, *probe}, {{3, "y"}, *y}}));
+    EXPECT_EQ(found->records, (std::vector<FoundRecord>{{{1, "p", "tag-p"}, *probe}, {{3, "y", "tag-y"}, *y}}));
 }
 
 TEST_F(RecordFileTest, FileCutShortNeverGivesAPartialObject) {
@@ -199,9 +199,9 @@ TEST_F(RecordFileTest, DamagedObjectIsReportedWithItsName) {
 TEST(RecordFile, DamageAnywhereInALargeObjectIsFound) {
     constexpr std::size_t kSize = (std::size_t{3} << 20) + 10;
     SimulatedDisk disk;
-    const auto x = make_file(disk)->append({1, "x"}, filled(kSize, 1));
+    const auto x = make_file(disk)->append({1, "x", "tag-x"}, filled(kSize, 1));
     ASSERT_TRUE(x);
-    const FoundRecord record{{1, "x"}, *x};
+    const FoundRecord record{{1, "x", "tag-x"}, *x};
     const auto contents = disk.durable();
     const auto undamaged = scan_after_restart(contents);
     ASSERT_TRUE(undamaged);
@@ -278,8 +278,8 @@ protected:
 
     void SetUp() override {
         for (std::uint64_t i = 0; i < kSize; ++i) bytes.push_back(std::byte(i % 251));
-        object = file->append({1, "x"}, bytes).value();
-        ASSERT_TRUE(file->append({2, "y"}, filled(10000, 9)));
+        object = file->append({1, "x", "tag-x"}, bytes).value();
+        ASSERT_TRUE(file->append({2, "y", "tag-y"}, filled(10000, 9)));
     }
 
     // Reads every range between two of these edges. Those that touch the damaged block must
@@ -338,7 +338,7 @@ TEST_F(ObjectPartTest, DamagedChecksumFailsOnlyReadsThatTouchItsBlock) {
 }
 
 TEST_F(ObjectPartTest, ReadsOnlyTheBlocksItTouches) {
-    const auto large = file->append({3, "large"}, filled(1 << 20, 5));
+    const auto large = file->append({3, "large", "tag-large"}, filled(1 << 20, 5));
     ASSERT_TRUE(large);
     const auto before = disk.bytes_read();
     ASSERT_TRUE(file->read(*large, {100 * kBlock + 10, 100}));
@@ -356,6 +356,48 @@ TEST_F(ObjectPartTest, RefusesARangePastTheEnd) {
         ASSERT_FALSE(read);
         EXPECT_EQ(read.error().code, ErrorCode::invalid);
     }
+}
+
+TEST(RecordFile, EtagCanHaveAnyLengthUpToTheLimit) {
+    SimulatedDisk disk;
+    const auto file = make_file(disk);
+    std::vector<FoundRecord> expected;
+    for (const std::size_t size : {std::size_t{0}, std::size_t{1}, RecordFile::kMaxEtagSize}) {
+        const Change change{expected.size() + 1, "x", std::string(size, 'e')};
+        expected.push_back({change, file->append(change, filled(5000, 1)).value()});
+    }
+    const auto too_long =
+        file->append({9, "x", std::string(RecordFile::kMaxEtagSize + 1, 'e')}, filled(10, 1));
+    ASSERT_FALSE(too_long);
+    EXPECT_EQ(too_long.error().code, ErrorCode::invalid);
+    const auto deleted = file->append({9, "x", "e", true}, {});
+    ASSERT_FALSE(deleted);
+    EXPECT_EQ(deleted.error().code, ErrorCode::invalid);
+    const auto found = scan_after_restart(disk.durable());
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found->records, expected);
+    EXPECT_TRUE(found->suspects.empty());
+}
+
+TEST(RecordFile, RecordsOfAnySizeAreWholeAfterARestart) {
+    SimulatedDisk disk;
+    const auto file = make_file(disk);
+    std::vector<FoundRecord> expected;
+    // The steps are smaller than the ETag, so some records fit in one block less without it.
+    const std::string etag(RecordFile::kMaxEtagSize, 'e');
+    for (std::size_t size = 0; size <= 2 * RecordFile::kAlignment; size += 100) {
+        const Change change{expected.size() + 1, "x", etag};
+        const auto object = file->append(change, filled(size, 1));
+        ASSERT_TRUE(object);
+        const auto bytes = file->read(*object, {0, size});
+        ASSERT_TRUE(bytes) << size;
+        EXPECT_EQ(*bytes, filled(size, 1)) << size;
+        expected.push_back({change, *object});
+    }
+    const auto found = scan_after_restart(disk.durable());
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found->records, expected);
+    EXPECT_TRUE(found->suspects.empty());
 }
 
 }  // namespace

@@ -43,6 +43,29 @@ target_include_directories(store PUBLIC src)
 target_compile_options(store PRIVATE -Wall -Wextra -Wconversion -Werror)
 target_link_libraries(store PUBLIC data metadata)
 
+# Boost's headers are installed by tools/dev/Dockerfile.
+find_package(OpenSSL REQUIRED)
+find_package(EXPAT REQUIRED)
+add_library(http
+  src/http/body.cc
+  src/http/delete_objects.cc
+  src/http/digest.cc
+  src/http/s3_error.cc
+  src/http/server.cc
+  src/http/signature.cc)
+target_include_directories(http PUBLIC src)
+target_compile_options(http PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(http PUBLIC store PRIVATE EXPAT::EXPAT OpenSSL::Crypto)
+if(OSTORE_SANITIZE STREQUAL "thread")
+  # The data race checker does not understand memory fences. Without Asio's fences it still checks
+  # everything, and would report any code that needs them.
+  target_compile_definitions(http PRIVATE BOOST_ASIO_DISABLE_FENCED_BLOCK)
+endif()
+
+add_executable(ostore_server src/server_main.cc)
+target_compile_options(ostore_server PRIVATE -Wall -Wextra -Wconversion -Werror)
+target_link_libraries(ostore_server PRIVATE http)
+
 # Our own LSM tree. The store does not use it: it is kept to compare with RocksDB.
 add_library(lsm
   bench/lsm/file.cc
@@ -72,6 +95,14 @@ target_compile_options(store_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(store_test PRIVATE store ${ROCKSDB} GTest::gtest_main)
 gtest_discover_tests(store_test)
 
+add_executable(http_test tests/http/server_test.cc)
+target_compile_options(http_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(http_test PRIVATE http OpenSSL::Crypto GTest::gtest_main)
+gtest_discover_tests(http_test)
+
+add_test(NAME server_program
+  COMMAND ${CMAKE_SOURCE_DIR}/tests/program/server_program_test.sh $<TARGET_FILE:ostore_server>)
+
 add_executable(lsm_test
   tests/lsm/manifest_test.cc
   tests/lsm/metadata_store_test.cc
@@ -85,4 +116,10 @@ if(OSTORE_BENCH)
   add_executable(metadata_bench bench/metadata_bench.cc)
   target_compile_options(metadata_bench PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(metadata_bench PRIVATE lsm rocksdb Threads::Threads)
+  add_executable(put_bench bench/put_bench.cc)
+  target_compile_options(put_bench PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(put_bench PRIVATE http OpenSSL::Crypto)
+  add_executable(stall_server bench/stall_server.cc)
+  target_compile_options(stall_server PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(stall_server PRIVATE http)
 endif()
